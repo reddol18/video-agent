@@ -67,6 +67,7 @@ uv run uvicorn web.backend.main:app --reload --host 0.0.0.0 --port 8000
 ```powershell
 # 터미널 2 — 프론트 (포트 5173)
 $env:PATH = "C:\Program Files\Git\bin;" + $env:PATH
+$env:PYTHONUTF8='1'; $env:UV_NO_SYNC='1'
 Set-Location web\frontend
 npm run dev
 ```
@@ -79,10 +80,18 @@ PYTHONUTF8=1 PYTHONIOENCODING=utf-8 UV_NO_SYNC=1 \
   uv run uvicorn web.backend.main:app --reload --host 0.0.0.0 --port 8000
 
 # 터미널 2 — 프론트
-cd web/frontend && npm run dev
+cd web/frontend && PYTHONUTF8=1 UV_NO_SYNC=1 npm run dev
 ```
 
 브라우저에서 **http://localhost:5173** 을 엽니다. 프론트가 `/api`, `/ws` 요청을 8000번 백엔드로 넘깁니다.
+
+`npm run dev`는 시작 전에 타입 생성 단계(`predev` → `scripts/gen_ts_types.sh` → `uv run`)를 거칩니다. 이때도 백엔드가 떠 있으므로 프론트 터미널에도 `UV_NO_SYNC=1`을 둡니다.
+
+**5173번 포트가 막혔을 때.** 프론트는 5173번이 쓰이고 있으면 다른 포트로 넘어가지 않고 바로 실패합니다(`strictPort`). Windows는 재부팅 등으로 일부 포트 구간을 예약해 두기도 합니다. 예약 구간은 `netsh interface ipv4 show excludedportrange protocol=tcp`로 볼 수 있습니다. 이럴 때는 다른 포트를 지정해 띄우고, 브라우저 주소도 그 포트로 엽니다.
+
+```powershell
+npm run dev -- --port 5300    # → http://localhost:5300
+```
 백엔드는 `Application startup complete.`, 프론트는 `VITE ... ready` 가 보이면 준비된 것입니다. 백엔드는 처음 뜰 때 시간이 조금 걸립니다.
 
 ### 꼭 지킬 것
@@ -90,7 +99,7 @@ cd web/frontend && npm run dev
 | 규칙 | 이유 |
 |---|---|
 | 백엔드는 `PYTHONUTF8=1`로 띄운다 | 없으면 한글 경로·자막 처리에서 렌더가 실패합니다 |
-| 백엔드가 떠 있는 동안 `uv run`은 항상 `UV_NO_SYNC=1`로 | 자동 동기화가 실행 중인 환경의 패키지를 지워 백엔드가 죽은 적이 있습니다 |
+| 백엔드가 떠 있는 동안 `uv run`은 항상 `UV_NO_SYNC=1`로 (프론트 `npm run dev` 포함) | 자동 동기화가 실행 중인 환경의 패키지를 지워 백엔드가 죽은 적이 있습니다 |
 | Windows에서 프론트 전에 Git Bash를 PATH 앞에 | 그렇지 않으면 `bash`가 WSL로 잡혀 타입 생성 단계에서 실패합니다 |
 | 백엔드를 재시작할 때 자식 프로세스까지 종료 | `--reload` 리로더만 끄면 자식 프로세스가 8000번 포트를 계속 잡고 있습니다 |
 | `state.json`을 손으로 고치지 않는다 | 백엔드는 시작할 때 한 번만 읽습니다. 고칠 일이 있으면 API(아래 5장)를 씁니다 |
