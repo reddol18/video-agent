@@ -48,6 +48,8 @@ import FilmstripBar from "../components/FilmstripBar";
 // 구간 분할 보조 — 장면 설명을 텍스트로 검색해 클릭하면 그 시각으로 seek.
 import SceneSearchPanel, { type SceneSearchPick } from "../components/SceneSearchPanel";
 import MarkerCommentBar from "../components/MarkerCommentBar";
+// #429 — YouTube 주소로 푸티지(영상·썸네일) 가져오기 탭.
+import YoutubeImportTab from "../components/YoutubeImportTab";
 
 // 2026-06 — Setup/Editor 의 GEMINI_MODELS 목록과 동기화 유지(주석 책임).
 const STUDIO_GEMINI_MODELS: { value: string; label: string }[] = [
@@ -57,7 +59,7 @@ const STUDIO_GEMINI_MODELS: { value: string; label: string }[] = [
 ];
 const STUDIO_DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
 
-type Tab = "record" | "presentation" | "assets";
+type Tab = "record" | "presentation" | "youtube" | "assets";
 
 // footage 스튜디오 간 복사/붙여넣기 클립보드 (localStorage 직렬화).
 type StudioClipboardEntry = {
@@ -244,6 +246,17 @@ export default function Studio({ projectId, projectName, onGoToScenario, onBack,
     } finally {
       setPasting(false);
     }
+  }
+
+  // #429 — YouTube 가져오기 완료. 서버가 studio_assets 등록을 끝냈으므로 최신본을 받아 반영.
+  async function handleYoutubeImported() {
+    try {
+      const p = await getProject(projectId);
+      setAssets(p.studio_assets);
+    } catch (e) {
+      console.warn("[youtube] 자산 목록 갱신 실패:", e);
+    }
+    setTab("assets");
   }
 
   async function handleDeleteAsset(assetId: string) {
@@ -505,7 +518,7 @@ export default function Studio({ projectId, projectName, onGoToScenario, onBack,
       <div style={s.tabs}>
         {/* #313 — presentation 탭을 활성화. PDF/HTML 을 브라우저에서 직접
             캡처하여 백엔드 Playwright 호출(=비용)을 건너뛴다. */}
-        {(["record", "presentation", "assets"] as Tab[]).map((t) => (
+        {(["record", "presentation", "youtube", "assets"] as Tab[]).map((t) => (
           <button
             key={t}
             style={{ ...s.tab, ...(tab === t ? s.tabActive : {}) }}
@@ -513,6 +526,7 @@ export default function Studio({ projectId, projectName, onGoToScenario, onBack,
           >
             {t === "record" && "화면 녹화"}
             {t === "presentation" && "프레젠테이션"}
+            {t === "youtube" && "YouTube 가져오기"}
             {t === "assets" && `footage 목록 (${assets.length})`}
           </button>
         ))}
@@ -535,6 +549,12 @@ export default function Studio({ projectId, projectName, onGoToScenario, onBack,
           <PresentationTab
             projectId={projectId}
             onAssetsAdded={handleAssetsUpdated}
+          />
+        )}
+        {tab === "youtube" && (
+          <YoutubeImportTab
+            projectId={projectId}
+            onImported={handleYoutubeImported}
           />
         )}
         {tab === "assets" && (
@@ -1135,6 +1155,7 @@ function AssetsTab({
     split: "구간분할",
     presentation: "프레젠테이션",
     imported: "가져오기",
+    youtube: "YouTube",
   };
 
   // 크롭 편집 화면
@@ -1581,8 +1602,28 @@ function AssetsTab({
                   <span style={s.splitChildBadge} title="다른 자산에서 구간분할된 조각입니다">
                     분할
                   </span>
+                ) : asset.source === "youtube" ? (
+                  // #429 — YouTube 에서 가져온 자산(영상·썸네일).
+                  <span
+                    style={{ ...s.badge, color: "#f87171", borderColor: "#5a2a2a" }}
+                    title={asset.youtube_role === "thumbnail" ? "YouTube 썸네일" : "YouTube 에서 가져온 영상"}
+                  >
+                    YouTube{asset.youtube_role === "thumbnail" ? " 썸네일" : ""}
+                  </span>
                 ) : (
                   <span style={s.badge}>{sourceLabel[asset.source] ?? asset.source}</span>
+                )}
+                {asset.source === "youtube" && asset.source_url && (
+                  <a
+                    href={asset.source_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => e.stopPropagation()}
+                    style={{ fontSize: 11, color: "#93c5fd", textDecoration: "underline" }}
+                    title={asset.source_url}
+                  >
+                    원본 ↗
+                  </a>
                 )}
                 <span style={s.badge}>
                   {asset.asset_type === "video" ? "동영상"

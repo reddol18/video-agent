@@ -34,6 +34,7 @@ from .routers import (
     clip_library,
     series,
     scene_comments,
+    youtube_import,
 )
 
 app = FastAPI(title="video-agent web editor API")
@@ -74,6 +75,8 @@ app.include_router(series.router)
 # 씬 편집 지시 코멘트 — 김감독이 씬에 남긴 지시를 저장하고, 클로드 에이전트가
 # open 코멘트를 처리한 뒤 resolve 로 완료 이력을 남긴다.
 app.include_router(scene_comments.router)
+# #429 — YouTube 주소로 푸티지(영상·썸네일) 가져오기. 진행률은 /ws/{task_id}.
+app.include_router(youtube_import.router)
 
 
 @app.websocket("/ws/{task_id}")

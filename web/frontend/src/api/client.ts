@@ -173,6 +173,34 @@ export const indexFootage = (id: string, force = false) =>
     .post<{ task_id: string }>(`/api/projects/${id}/index-footage`, { force })
     .then((r) => r.data.task_id);
 
+// ── #429 YouTube 가져오기 ──────────────────────────────────────────────────
+export interface YoutubeProbeResult {
+  video_id: string;
+  title: string;
+  duration_sec: number;
+  thumbnail_url: string;
+  existing_assets: string[];
+}
+
+export const probeYoutube = (projectId: string, url: string) =>
+  api
+    .post<YoutubeProbeResult>(`/api/projects/${projectId}/studio/youtube/probe`, { url })
+    .then((r) => r.data);
+
+export interface YoutubeImportBody {
+  url: string;
+  start_sec?: number | null;
+  end_sec?: number | null;
+  label?: string;
+  include_thumbnail?: boolean;
+}
+
+/** 백그라운드 다운로드 시작 → task_id. 진행률은 wsUrl(task_id) 로 구독. */
+export const importYoutube = (projectId: string, body: YoutubeImportBody) =>
+  api
+    .post<{ task_id: string }>(`/api/projects/${projectId}/studio/youtube/import`, body)
+    .then((r) => r.data.task_id);
+
 // Setup Step 3의 `gemini_content` 카드 활성화 판정용.
 // indexed=false 면 청크 description 활용이 0이라 결과가 `gemini_filename`과 동일해지므로
 // 카드를 disabled 처리. 인덱싱된 footage 가 1개 이상이면 indexed=true.
@@ -256,8 +284,12 @@ export const scenePreviewUrl = (projectId: string, sceneId: number, bust?: numbe
   `${BASE}/api/projects/${projectId}/scenes/${sceneId}/preview${bust ? `?force=true&_=${bust}` : ""}`;
 
 // signal: 이어보기 프리페치 취소용(옵셔널). 미지정 시 기존 동작과 100% 동일.
-export async function getScenePreview(projectId: string, sceneId: number, signal?: AbortSignal): Promise<Blob> {
-  const res = await fetch(`/api/projects/${projectId}/scenes/${sceneId}/preview`, { method: "POST", signal });
+/** quality "low" — 모바일 검토 모드용 저용량 사본(긴 변 640px). 생략하면 기존 고화질 그대로. */
+export async function getScenePreview(
+  projectId: string, sceneId: number, signal?: AbortSignal, quality?: "high" | "low",
+): Promise<Blob> {
+  const q = quality === "low" ? "?quality=low" : "";
+  const res = await fetch(`/api/projects/${projectId}/scenes/${sceneId}/preview${q}`, { method: "POST", signal });
   if (!res.ok) throw new Error(`preview 생성 실패: ${res.status}`);
   return res.blob();
 }

@@ -746,7 +746,7 @@ class FootageAsset(BaseModel):
     # 기존 video/image 자산과 동일한 풀에 통합 저장하되 asset_type 필드로 구분한다.
     # 분류 기준: 확장자 .mp3 .wav .m4a .ogg .aac .flac → audio.
     asset_type: Literal["video", "image", "audio"]
-    source: Literal["recorded", "split", "presentation", "imported"]
+    source: Literal["recorded", "split", "presentation", "imported", "youtube"]
     created_at: str = ""
     # ── 분할 출처 추적 ─────────────────────────────────────────────────────
     # split_from : 이 자산이 구간분할 조각이면 잘라낸 원본의 asset_id. 조각이 아니면 "".
@@ -763,6 +763,15 @@ class FootageAsset(BaseModel):
     # markers 가 특정 시각에 묶인 메모라면, note 는 이 영상 전체에 대한 자유 메모
     # (내용 요약·쓸 곳·주의점 등). 기본값 "" 이라 기존 state.json 도 그대로 로드된다.
     note: str = ""
+    # ── #429 — YouTube 가져오기 출처 ───────────────────────────────────────
+    # source="youtube" 자산의 원본 정보. 모두 기본값이 있어 기존 state.json 도 그대로 로드된다.
+    # youtube_role: "video"(가져온 영상) / "thumbnail"(그 영상의 썸네일 이미지) / ""(해당 없음).
+    # clip_start_sec/clip_end_sec: 구간 가져오기면 원본 영상 기준 시각, 전체면 None.
+    source_url: str = ""
+    youtube_video_id: str = ""
+    youtube_role: Literal["", "video", "thumbnail"] = ""
+    clip_start_sec: Optional[float] = None
+    clip_end_sec: Optional[float] = None
 
 
 class SplitPoint(BaseModel):

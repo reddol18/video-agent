@@ -721,9 +721,15 @@ export interface FootageAsset {
   label: string;
   // #289/#290 — audio 타입 자산 (BGM/SFX 공용) 추가.
   asset_type: "video" | "image" | "audio";
-  source: "recorded" | "split" | "presentation" | "imported";
+  source: "recorded" | "split" | "presentation" | "imported" | "youtube";
   created_at: string;
   crop?: CropRect | null;
+  // ── #429 YouTube 가져오기 출처 (source === "youtube") ───────────────────────
+  source_url?: string;
+  youtube_video_id?: string;
+  youtube_role?: "" | "video" | "thumbnail";
+  clip_start_sec?: number | null;
+  clip_end_sec?: number | null;
   // ── 로컬 파일 출처 표시 (#272) ────────────────────────────────────────────
   // origin === "local" 인 경우 썸네일을 서버 API가 아닌 브라우저(File→video→canvas)로 생성한다.
   // 기존 데이터(undefined)와 명시적 "server"는 모두 서버 썸네일 API 경로를 사용한다 (회귀 안전).

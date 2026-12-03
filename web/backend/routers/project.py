@@ -2725,6 +2725,7 @@ def delete_preview_cache(project_id: str, scene_id: int):
     try:
         from src.render_spec import preview_stages as _stages_del
         _stages_del.purge_stage(cache_dir, scene_id, "final")
+        _stages_del.purge_stage(cache_dir, scene_id, _MOBILE_PREVIEW_STAGE)
     except Exception as _purge_err:
         print(f"[preview-cache] final purge 실패(무시): {_purge_err}", flush=True)
     return {"ok": True}
@@ -2752,8 +2753,80 @@ PREVIEW_SLOT_TIMEOUT_SEC = 300.0
 _PREVIEW_INFLIGHT = _keyed_locks.SingleFlight()
 
 
+# ── 모바일 저용량 미리보기 (#427 후속) ─────────────────────────────────────
+#
+# 모바일 검토 모드는 화질보다 전송량·로딩 속도가 중요하다. 고화질 미리보기 파이프라인은
+# 그대로 두고(데스크톱 품질·캐시 불변), 그 결과물을 작게 다시 인코딩한 사본을 따로 캐시한다.
+# 키는 고화질 결과물의 내용 해시라, 씬이 바뀌어 고화질이 새로 만들어지면 자동으로 새 사본이 된다.
+_MOBILE_PREVIEW_STAGE = "mobile"
+_MOBILE_PREVIEW_MAX_SIDE = 640      # 긴 변 상한(가로 640×360, 세로 360×640)
+_MOBILE_PREVIEW_PARAMS = {"max_side": _MOBILE_PREVIEW_MAX_SIDE, "crf": 30, "maxrate": "700k",
+                          "abitrate": "64k", "v": 1}
+
+
+def _mobile_preview_from(project_id: str, scene_id: int, hq_path: Path) -> Path | None:
+    """고화질 미리보기 파일에서 저용량 사본을 만들어(또는 캐시에서 찾아) 경로를 돌려준다. 실패 시 None."""
+    import hashlib, tempfile
+    from src.render_spec import preview_stages as _stages
+    try:
+        h = hashlib.sha256()
+        with open(hq_path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        key = _stages.stage_hash(_MOBILE_PREVIEW_STAGE, {"src": h.hexdigest(), **_MOBILE_PREVIEW_PARAMS})
+        cache_dir = store.get_cache_dir(project_id)
+        hit = _stages.lookup(cache_dir, scene_id, _MOBILE_PREVIEW_STAGE, key)
+        if hit.hit:
+            return hit.cached
+        fd, tmp = tempfile.mkstemp(suffix=".mp4", prefix="vag_mobile_preview_")
+        os.close(fd)
+        try:
+            m = _MOBILE_PREVIEW_MAX_SIDE
+            vf = (f"scale=w='min({m},iw)':h='min({m},ih)'"
+                  ":force_original_aspect_ratio=decrease:force_divisible_by=2")
+            cmd = [ffmpeg_bin(), "-y", "-v", "error", "-i", str(hq_path), "-vf", vf,
+                   "-c:v", "libx264", "-preset", "veryfast", "-crf", str(_MOBILE_PREVIEW_PARAMS["crf"]),
+                   "-maxrate", _MOBILE_PREVIEW_PARAMS["maxrate"], "-bufsize", "1400k",
+                   "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", _MOBILE_PREVIEW_PARAMS["abitrate"], "-ac", "1",
+                   "-movflags", "+faststart", tmp]
+            r = subprocess.run(cmd, capture_output=True)
+            if r.returncode != 0 or not Path(tmp).exists() or Path(tmp).stat().st_size == 0:
+                print(f"[preview-mobile] 인코딩 실패 scene={scene_id}: "
+                      f"{r.stderr.decode('utf-8', 'replace')[-300:]}", flush=True)
+                return None
+            stored = _stages.store(cache_dir, scene_id, _MOBILE_PREVIEW_STAGE, key, tmp)
+            print(f"[preview-mobile] scene={scene_id} {hq_path.stat().st_size // 1024}KB → "
+                  f"{stored.stat().st_size // 1024}KB", flush=True)
+            return stored
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    except Exception as e:
+        print(f"[preview-mobile] 실패 scene={scene_id}: {e}", flush=True)
+        return None
+
+
 @router.post("/{project_id}/scenes/{scene_id}/preview")
 def scene_preview_render(
+    project_id: str,
+    scene_id: int,
+    background_tasks: BackgroundTasks,
+    quality: str = "high",
+):
+    """quality=low 이면 고화질 결과물을 작게 다시 인코딩한 모바일용 사본을 돌려준다.
+    사본 생성에 실패하면 고화질을 그대로 돌려준다(미리보기가 안 나오는 것보다 낫다)."""
+    resp = _scene_preview_render_gated(project_id, scene_id, background_tasks)
+    if quality != "low":
+        return resp
+    hq_path = Path(getattr(resp, "path", "") or "")
+    if not hq_path.is_file():
+        return resp
+    low = _mobile_preview_from(project_id, scene_id, hq_path)
+    if low is None:
+        return resp
+    return FileResponse(str(low), media_type="video/mp4", filename=f"preview_scene_{scene_id:03d}_low.mp4")
+
+
+def _scene_preview_render_gated(
     project_id: str,
     scene_id: int,
     background_tasks: BackgroundTasks,

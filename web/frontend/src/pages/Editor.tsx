@@ -112,6 +112,10 @@ import TextOverlayEditor from "../components/TextOverlayEditor";
 import SfxEditor from "../components/SfxEditor";
 import SceneTagsEditor from "../components/SceneTagsEditor";
 import SceneCommentEditor from "../components/SceneCommentEditor";
+// 이슈 #427 — 폭 768px 이하에서는 모바일 검토 모드 화면을 쓴다.
+import MobileReviewView from "../components/MobileReviewView";
+import { MOBILE_MEDIA_QUERY } from "../hooks/useMediaQuery";
+import type { SceneComment } from "../types";
 import SceneSpeakerPicker from "../components/SceneSpeakerPicker";
 import SpeakerDictionaryModal from "../components/SpeakerDictionaryModal";
 import EmojiPicker from "../components/EmojiPicker";
@@ -971,7 +975,65 @@ function AssetThumbnail({ projectId, asset }: { projectId: string; asset: Footag
 
 // ── Editor ────────────────────────────────────────────────────────────────
 
-export default function Editor({ projectId, onBack, onOpenStudio, onOpenBgm }: { projectId: string; onBack?: () => void; onOpenStudio?: (assetId?: string) => void; onOpenBgm?: () => void }) {
+type EditorProps = { projectId: string; onBack?: () => void; onOpenStudio?: (assetId?: string) => void; onOpenBgm?: () => void };
+
+// 모바일에서 "데스크톱 화면으로 보기"를 고르면 폭 분기를 무시한다(기기 단위로 기억).
+const FORCE_DESKTOP_KEY = "editor_force_desktop";
+function _readForceDesktop(): boolean {
+  try { return localStorage.getItem(FORCE_DESKTOP_KEY) === "1"; } catch { return false; }
+}
+function _writeForceDesktop(v: boolean): void {
+  try {
+    if (v) localStorage.setItem(FORCE_DESKTOP_KEY, "1");
+    else localStorage.removeItem(FORCE_DESKTOP_KEY);
+  } catch { /* ignore */ }
+}
+
+function _isMobileWidthNow(): boolean {
+  try { return window.matchMedia(MOBILE_MEDIA_QUERY).matches; } catch { return false; }
+}
+
+/** 코멘트가 서버에 반영된 뒤 로컬 상태(zustand + IndexedDB)를 맞춘다 — 데스크톱 씬 카드와 같은 경로. */
+function _applyCommentsLocally(projectId: string, sceneId: number, comments: SceneComment[]): void {
+  useStore.getState().updateScene(sceneId, { comments });
+  void _localUpdateScene(projectId, sceneId, { comments });
+}
+
+/** 편집기 진입점 — 폭 768px 이하이면 모바일 검토 모드, 아니면 기존 데스크톱 편집기를 그대로 렌더한다. */
+export default function Editor(props: EditorProps) {
+  // 폭 판정은 진입 시 한 번만 — 실시간으로 따라가면 데스크톱에서 창을 줄이는 순간 DesktopEditor 가
+  // 언마운트돼 열린 모달·작성 중 입력·저장 대기 편집이 사라진다.
+  const [isMobile] = useState<boolean>(() => _isMobileWidthNow());
+  const [forceDesktop, setForceDesktop] = useState<boolean>(() => _readForceDesktop());
+
+  if (isMobile && !forceDesktop) {
+    return (
+      <MobileReviewView
+        projectId={props.projectId}
+        onBack={props.onBack}
+        onSwitchToDesktop={() => { _writeForceDesktop(true); setForceDesktop(true); }}
+        syncFromServer={syncProjectFromServer}
+        onCommentsChange={(sceneId, comments) => _applyCommentsLocally(props.projectId, sceneId, comments)}
+      />
+    );
+  }
+  return (
+    <>
+      <DesktopEditor {...props} />
+      {/* 좁은 화면에서 데스크톱을 강제로 보고 있을 때만 — 검토 모드로 돌아가는 버튼. */}
+      {isMobile && forceDesktop && (
+        <button
+          style={styles.backToMobileBtn}
+          onClick={() => { _writeForceDesktop(false); setForceDesktop(false); }}
+        >
+          📱 검토 모드로
+        </button>
+      )}
+    </>
+  );
+}
+
+function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorProps) {
   const {
     project, setProject, updateScene,
     selectedSceneId, selectScene,
@@ -1527,7 +1589,8 @@ export default function Editor({ projectId, onBack, onOpenStudio, onOpenBgm }: {
     function onKey(e: KeyboardEvent) {
       const mod = e.metaKey || e.ctrlKey;
       const target = e.target as HTMLElement | null;
-      const inField = !!target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable);
+      // data-local-shortcuts: 자체 키 처리를 하는 팝업(코멘트 이미지 자산 선택 등) 안에서는 전역 단축키를 끈다.
+      const inField = !!target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable || !!target.closest?.("[data-local-shortcuts]"));
       if (mod && !e.shiftKey && (e.key === "b" || e.key === "B")) {
         e.preventDefault();
         if (onOpenBgm) handleOpenBgmSmart();
@@ -1584,6 +1647,10 @@ export default function Editor({ projectId, onBack, onOpenStudio, onOpenBgm }: {
       created_at: meta?.created_at ?? "",
       crop: meta?.crop ?? null,
       origin: "server" as const,
+      // #429 — YouTube 출처 메타 (썸네일 묶음 표시용).
+      source_url: meta?.source_url ?? "",
+      youtube_video_id: meta?.youtube_video_id ?? "",
+      youtube_role: meta?.youtube_role ?? "",
     };
   });
   // #290 — 오버레이 SFX UI에서 사용. studio_assets 중 asset_type="audio"만 추출.
@@ -5355,11 +5422,23 @@ function ImageOverlayEditor({
           {!currentAsset && (
             <option value={overlay.image_asset_id}>{`(미해석: ${overlay.image_asset_id})`}</option>
           )}
-          {imageAssets.map((a) => (
-            <option key={a.asset_id} value={a.asset_id}>
-              {a.label || a.filename}
-            </option>
-          ))}
+          {/* #429 — YouTube 썸네일은 별도 묶음으로 맨 위. 없으면 기존과 같은 평면 목록. */}
+          {(() => {
+            const yt = imageAssets.filter((a) => a.youtube_role === "thumbnail");
+            const rest = imageAssets.filter((a) => a.youtube_role !== "thumbnail");
+            const opt = (a: FootageAsset) => (
+              <option key={a.asset_id} value={a.asset_id}>
+                {a.label || a.filename}
+              </option>
+            );
+            if (yt.length === 0) return rest.map(opt);
+            return (
+              <>
+                <optgroup label="YouTube 썸네일">{yt.map(opt)}</optgroup>
+                {rest.length > 0 && <optgroup label="이미지 오버레이 자산">{rest.map(opt)}</optgroup>}
+              </>
+            );
+          })()}
         </select>
         {currentAsset && projectId && (
           <div style={{ display: "flex", justifyContent: "center", marginTop: 2 }}>
@@ -5645,7 +5724,25 @@ function ImageAssetPickerModal({
               padding: 4,
             }}
           >
-            {filtered.map((a) => (
+            {/* #429 — YouTube 썸네일 묶음을 맨 위에. 썸네일이 없으면 기존과 같은 평면 그리드. */}
+            {((): Array<FootageAsset | { header: string }> => {
+              const yt = filtered.filter((a) => a.youtube_role === "thumbnail");
+              const rest = filtered.filter((a) => a.youtube_role !== "thumbnail");
+              if (yt.length === 0) return rest;
+              return [
+                { header: "YouTube 썸네일" },
+                ...yt,
+                ...(rest.length > 0 ? [{ header: "이미지 오버레이 자산" }] : []),
+                ...rest,
+              ];
+            })().map((a) => "header" in a ? (
+              <div
+                key={`hdr-${a.header}`}
+                style={{ gridColumn: "1/-1", color: "#22d3ee", fontSize: 11, fontWeight: 700, marginTop: 4 }}
+              >
+                {a.header}
+              </div>
+            ) : (
               <button
                 key={a.asset_id}
                 onClick={() => onPick(a)}
@@ -6942,6 +7039,7 @@ function SceneItem({ projectId, scene, isSelected, isMultiSelected, isHighlighte
         sceneId={scene.scene_id}
         comments={scene.comments ?? []}
         onCommentsChange={onUpdateComments}
+        imageAssets={imageAssets}
       />
 
       <textarea
@@ -8801,6 +8899,8 @@ function SceneItem({ projectId, scene, isSelected, isMultiSelected, isHighlighte
 // #257 — FilterAddButton은 EffectAddPanel.tsx로 이동 (씬 카드 외 사이드 패널에서만 사용).
 
 const styles: Record<string, React.CSSProperties> = {
+  // #427 — 좁은 화면에서 데스크톱 강제 보기 중일 때만 노출되는 "검토 모드로" 버튼.
+  backToMobileBtn: { position: "fixed", right: 12, bottom: 12, zIndex: 1000, minHeight: 44, padding: "0 16px", background: "#1d4ed8", color: "#fff", border: "none", borderRadius: 999, fontSize: 14, fontWeight: 600, boxShadow: "0 4px 16px rgba(0,0,0,0.5)", cursor: "pointer" },
   layout: { display: "flex", height: "100vh", background: "#0f0f0f", color: "#fff" },
   sidebar: { width: 240, borderRight: "1px solid #222", display: "flex", flexDirection: "column", flexShrink: 0 },
   sidebarHeader: { padding: "12px 12px 8px", borderBottom: "1px solid #222", display: "flex", flexDirection: "column", gap: 8 },

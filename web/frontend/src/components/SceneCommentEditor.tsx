@@ -14,11 +14,12 @@
  * 결과를 onCommentsChange 로 올려보내 상위(zustand/IndexedDB)와 동기화한다.
  * 코멘트는 렌더 결과에 영향을 주지 않으므로 preview-cache 무효화가 필요 없다.
  */
-import { useMemo, useRef, useState } from "react";
-import type { CommentImage, SceneComment } from "../types";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { CommentImage, FootageAsset, SceneComment } from "../types";
 import {
   createSceneComment,
   deleteSceneComment,
+  getStudioAssets,
   reopenSceneComment,
   resolveSceneComment,
   updateSceneComment,
@@ -31,6 +32,33 @@ interface Props {
   comments: SceneComment[];
   /** 서버 반영 후 최신 목록을 상위로 전달 (zustand + IndexedDB 동기화용). */
   onCommentsChange: (comments: SceneComment[]) => void;
+  /** 모바일 검토 모드 전용 옵션. 주어지면 하단 고정 입력창 배치로 렌더한다(데스크톱은 미지정). */
+  mobile?: MobileCommentOptions;
+  /**
+   * #429 — 레퍼런스로 첨부할 수 있는 이미지 자산 목록(Alt+I / 🖼 자산 버튼).
+   * 미지정이면 선택 팝업을 열 때 studio assets API 로 받아 asset_type==="image" 만 쓴다.
+   */
+  imageAssets?: FootageAsset[];
+}
+
+/** 모바일 검토 모드에서 입력창 옆 버튼(⏱ 현재 시각 · 📷 현재 프레임)이 쓰는 연결 고리. */
+export interface MobileCommentOptions {
+  /** 미리보기 현재 재생 위치(초). 미리보기가 없으면 null. */
+  getCurrentTimeSec: () => number | null;
+  /** 미리보기 현재 프레임 캡처. 실패 시 null. */
+  captureFrame: () => Promise<Blob | null>;
+  /** 화면 하단에서 입력창을 띄울 거리(px) — 키보드 높이 보정용. */
+  bottomInset: number;
+  /** 하단 고정 입력창 높이가 바뀌면 알린다(상위가 본문 아래 여백을 맞추도록). */
+  onInputBarHeightChange?: (heightPx: number) => void;
+}
+
+/** 초 → "[m:ss.s]" 형태의 시각 표기. */
+export function formatTimeTag(sec: number): string {
+  const t = Math.max(0, Math.round(sec * 10) / 10);
+  const m = Math.floor(t / 60);
+  const s = t - m * 60;
+  return `[${m}:${s.toFixed(1).padStart(4, "0")}]`;
 }
 
 /** ISO8601 → "3월 5일 14:22" 형태의 짧은 로컬 표기. */
@@ -43,7 +71,14 @@ function formatWhen(iso?: string | null): string {
   ).padStart(2, "0")}`;
 }
 
-export default function SceneCommentEditor({ projectId, sceneId, comments, onCommentsChange }: Props) {
+export default function SceneCommentEditor({
+  projectId,
+  sceneId,
+  comments,
+  onCommentsChange,
+  mobile,
+  imageAssets,
+}: Props) {
   const [draft, setDraft] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -55,6 +90,25 @@ export default function SceneCommentEditor({ projectId, sceneId, comments, onCom
   const [draftImages, setDraftImages] = useState<CommentImage[]>([]);
   const [uploading, setUploading] = useState(false);
   const draftRef = useRef<HTMLTextAreaElement>(null);
+  // ── 모바일 검토 모드 전용 상태(데스크톱에서는 쓰이지 않는다) ──
+  const [openListExpanded, setOpenListExpanded] = useState(true);
+  const [capturing, setCapturing] = useState(false);
+  const mobileBarRef = useRef<HTMLDivElement>(null);
+  const galleryInputRef = useRef<HTMLInputElement>(null);
+  const onBarHeightChange = mobile?.onInputBarHeightChange;
+  const isMobile = !!mobile;
+
+  // 하단 고정 입력창 높이를 상위에 알린다 — 본문이 입력창 뒤로 숨지 않도록.
+  useEffect(() => {
+    if (!isMobile || !onBarHeightChange) return;
+    const el = mobileBarRef.current;
+    if (!el) return;
+    onBarHeightChange(el.offsetHeight);
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => onBarHeightChange(el.offsetHeight));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [isMobile, onBarHeightChange]);
 
   const open = useMemo(() => comments.filter((c) => c.status === "open"), [comments]);
   const done = useMemo(() => comments.filter((c) => c.status === "done"), [comments]);
@@ -114,6 +168,71 @@ export default function SceneCommentEditor({ projectId, sceneId, comments, onCom
     }
   }
 
+  // ── #429 이미지 자산을 레퍼런스로 첨부 (Alt+I / 🖼 자산 버튼) ──
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [fetchedAssets, setFetchedAssets] = useState<FootageAsset[] | null>(null);
+  const [pickerLoading, setPickerLoading] = useState(false);
+
+  const pickerList = useMemo(
+    () => (imageAssets ?? fetchedAssets ?? []).filter((a) => a.asset_type === "image"),
+    [imageAssets, fetchedAssets],
+  );
+
+  async function openAssetPicker() {
+    if (busy || uploading) return;
+    setPickerOpen(true);
+    if (imageAssets) return;
+    setPickerLoading(true);
+    try {
+      const all = await getStudioAssets(projectId);
+      setFetchedAssets(all.filter((a) => a.asset_type === "image"));
+    } catch {
+      setError("이미지 자산 목록을 불러오지 못했습니다");
+      setFetchedAssets([]);
+    } finally {
+      setPickerLoading(false);
+    }
+  }
+
+  function closeAssetPicker() {
+    setPickerOpen(false);
+    requestAnimationFrame(() => draftRef.current?.focus());
+  }
+
+  /** 자산 원본 이미지를 받아 기존 첨부 경로(attachImages → uploadCommentImage)로 넘긴다. */
+  async function attachAsset(a: FootageAsset) {
+    setPickerOpen(false);
+    setError(null);
+    try {
+      const res = await fetch(`/api/projects/${projectId}/footage/${encodeURIComponent(a.filename)}/stream`);
+      if (!res.ok) throw new Error(String(res.status));
+      const blob = await res.blob();
+      await attachImages([new File([blob], a.filename, { type: blob.type || "image/jpeg" })]);
+    } catch {
+      setError(`이미지 자산을 불러오지 못했습니다: ${a.label || a.filename}`);
+    }
+  }
+
+  /** 입력창 키 처리 — Alt+I 로 자산 선택 팝업. Mac Option+I 데드키 입력도 막기 위해 code 로 판별. */
+  function handleAssetShortcut(e: React.KeyboardEvent<HTMLTextAreaElement>): boolean {
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === "KeyI") {
+      e.preventDefault();
+      void openAssetPicker();
+      return true;
+    }
+    return false;
+  }
+
+  const assetPicker = pickerOpen ? (
+    <ImageAssetPopup
+      projectId={projectId}
+      assets={pickerList}
+      loading={pickerLoading}
+      onPick={(a) => void attachAsset(a)}
+      onClose={closeAssetPicker}
+    />
+  ) : null;
+
   function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
     const items = Array.from(e.clipboardData?.items || []);
     const imgs = items
@@ -166,6 +285,220 @@ export default function SceneCommentEditor({ projectId, sceneId, comments, onCom
       await deleteSceneComment(projectId, sceneId, id);
       return comments.filter((c) => c.id !== id);
     });
+  }
+
+  // ── 모바일 검토 모드 — 같은 상태/API 핸들러를 쓰고 배치만 다르다 ──
+  if (mobile) {
+    const insertTimeTag = () => {
+      const sec = mobile.getCurrentTimeSec();
+      if (sec == null) {
+        setError("미리보기가 아직 준비되지 않았습니다");
+        return;
+      }
+      const tag = formatTimeTag(sec);
+      setDraft((prev) => (prev ? `${tag} ${prev}` : `${tag} `));
+      const el = draftRef.current;
+      requestAnimationFrame(() => {
+        if (!el) return;
+        el.focus();
+        const end = el.value.length;
+        try { el.setSelectionRange(end, end); } catch { /* ignore */ }
+      });
+    };
+    const attachCurrentFrame = async () => {
+      if (capturing || uploading) return;
+      setCapturing(true);
+      setError(null);
+      try {
+        const blob = await mobile.captureFrame();
+        if (!blob) {
+          setError("현재 프레임을 캡처하지 못했습니다");
+          return;
+        }
+        await attachImages([blob]);
+      } finally {
+        setCapturing(false);
+      }
+    };
+    const draftRows = Math.min(4, Math.max(1, draft.split("\n").length));
+    const canSend = !!draft.trim() && !busy && !uploading;
+
+    return (
+      <div style={m.container}>
+        {/* 열린 편집 지시 — 접고 펼 수 있다 */}
+        <button style={m.sectionToggle} onClick={() => setOpenListExpanded((v) => !v)}>
+          <span style={styles.caret}>{openListExpanded ? "▾" : "▸"}</span>
+          열린 편집 지시 {open.length}건
+        </button>
+        {openListExpanded && open.length === 0 && (
+          <div style={m.emptyHint}>아직 남긴 지시가 없습니다. 아래 입력창에 적어 보내세요.</div>
+        )}
+        {openListExpanded &&
+          open.map((c) =>
+            editingId === c.id ? (
+              <div key={c.id} style={styles.editRow}>
+                <textarea
+                  style={{ ...styles.input, ...m.textInput }}
+                  value={editingText}
+                  onChange={(e) => setEditingText(e.target.value)}
+                  rows={3}
+                  autoFocus
+                />
+                <div style={styles.editActions}>
+                  <button style={{ ...styles.btnPrimary, ...m.touchBtn }} onClick={() => handleSaveEdit(c.id)} disabled={busy}>
+                    저장
+                  </button>
+                  <button style={{ ...styles.btnGhost, ...m.touchBtn }} onClick={() => setEditingId(null)} disabled={busy}>
+                    취소
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div key={c.id} style={{ ...styles.openItem, ...m.openItem }}>
+                <span style={{ ...styles.openBody, ...m.openBody }}>
+                  {c.body}
+                  {(c.images?.length ?? 0) > 0 && (
+                    <span style={styles.savedThumbRow}>
+                      {c.images!.map((img) => (
+                        <a key={img.id} href={img.url} target="_blank" rel="noreferrer" style={styles.thumbWrap}>
+                          <img src={img.url} alt={`이미지${img.index}`} style={styles.thumb} />
+                          <span style={styles.thumbBadge}>{img.index}</span>
+                        </a>
+                      ))}
+                    </span>
+                  )}
+                </span>
+                <span style={styles.itemActions}>
+                  <button style={m.iconBtn} title="완료 처리" aria-label="완료 처리" onClick={() => handleResolve(c.id)} disabled={busy}>
+                    ✓
+                  </button>
+                  <button
+                    style={m.iconBtn}
+                    title="수정"
+                    aria-label="수정"
+                    onClick={() => {
+                      setEditingId(c.id);
+                      setEditingText(c.body);
+                    }}
+                    disabled={busy}
+                  >
+                    ✎
+                  </button>
+                  <button style={m.iconBtn} title="삭제" aria-label="삭제" onClick={() => handleDelete(c.id)} disabled={busy}>
+                    ✕
+                  </button>
+                </span>
+              </div>
+            ),
+          )}
+
+        {/* 완료 이력 — 기본 숨김 */}
+        {done.length > 0 && (
+          <>
+            <button style={m.sectionToggle} onClick={() => setHistoryOpen((v) => !v)}>
+              <span style={styles.caret}>{historyOpen ? "▾" : "▸"}</span>
+              완료된 지시 {done.length}건
+            </button>
+            {historyOpen &&
+              done.map((c) => (
+                <div key={c.id} style={styles.doneItem}>
+                  <div style={styles.doneBodyRow}>
+                    <span style={{ ...styles.doneBody, fontSize: 13 }}>{c.body}</span>
+                    <span style={styles.itemActions}>
+                      <button style={m.iconBtn} title="다시 열기" aria-label="다시 열기" onClick={() => handleReopen(c.id)} disabled={busy}>
+                        ↩
+                      </button>
+                    </span>
+                  </div>
+                  <div style={styles.doneMeta}>
+                    {c.resolved_by === "agent" ? "🤖 에이전트" : "👤 직접"} 처리 · {formatWhen(c.resolved_at)}
+                  </div>
+                  {c.resolution_note && <div style={styles.doneNote}>↳ {c.resolution_note}</div>}
+                </div>
+              ))}
+          </>
+        )}
+
+        {/* 하단 고정 입력창 — bottomInset 으로 키보드 위에 붙는다 */}
+        <div ref={mobileBarRef} style={{ ...m.bar, bottom: mobile.bottomInset }}>
+          {(draftImages.length > 0 || uploading || capturing) && (
+            <div style={styles.thumbRow}>
+              {draftImages.map((img) => (
+                <div key={img.id} style={styles.thumbWrap}>
+                  <img src={img.url} alt={`이미지${img.index}`} style={{ ...styles.thumb, width: 44, height: 44 }} />
+                  <span style={styles.thumbBadge}>{img.index}</span>
+                  <button
+                    style={{ ...styles.thumbRemove, ...m.thumbRemove }}
+                    aria-label="이미지 빼기"
+                    onClick={() => {
+                      setDraftImages((prev) => prev.filter((x) => x.id !== img.id));
+                      setDraft((prev) => prev.replace(new RegExp(`\\s*\\[이미지${img.index}\\]`, "g"), ""));
+                    }}
+                    disabled={busy || uploading}
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+              {(uploading || capturing) && <span style={styles.uploadingHint}>올리는 중…</span>}
+            </div>
+          )}
+          {error && <div style={styles.error}>{error}</div>}
+          <div style={m.barRow}>
+            <button style={m.barBtn} title="현재 프레임 첨부" aria-label="현재 프레임 첨부" onClick={() => void attachCurrentFrame()} disabled={busy || uploading || capturing}>
+              📷
+            </button>
+            <button style={m.barBtn} title="사진첩에서 고르기" aria-label="사진첩에서 고르기" onClick={() => galleryInputRef.current?.click()} disabled={busy || uploading}>
+              🖼
+            </button>
+            <button
+              style={m.barBtn}
+              title="이미지 자산에서 고르기 (Alt+I)"
+              aria-label="이미지 자산에서 고르기"
+              onClick={() => void openAssetPicker()}
+              disabled={busy || uploading}
+            >
+              🗂
+            </button>
+            <button style={m.barBtn} title="현재 시각 넣기" aria-label="현재 시각 넣기" onClick={insertTimeTag} disabled={busy}>
+              ⏱
+            </button>
+            <textarea
+              ref={draftRef}
+              style={{ ...styles.input, ...m.textInput, ...m.barInput }}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onPaste={handlePaste}
+              onKeyDown={(e) => { handleAssetShortcut(e); }}
+              rows={draftRows}
+              placeholder="편집 지시 입력…"
+              disabled={busy}
+            />
+            <button
+              style={{ ...m.sendBtn, ...(canSend ? {} : m.sendBtnDisabled) }}
+              aria-label="보내기"
+              onClick={() => void handleAdd()}
+              disabled={!canSend}
+            >
+              ↑
+            </button>
+          </div>
+          <input
+            ref={galleryInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            style={{ display: "none" }}
+            onChange={(e) => {
+              const imgs = Array.from(e.target.files || []).filter((f) => f.type.startsWith("image/"));
+              e.target.value = "";
+              if (imgs.length) void attachImages(imgs);
+            }}
+          />
+        </div>
+        {assetPicker}
+      </div>
+    );
   }
 
   return (
@@ -253,10 +586,11 @@ export default function SceneCommentEditor({ projectId, sceneId, comments, onCom
         ),
       )}
 
-      {/* 새 코멘트 입력 — 이미지 붙여넣기(Ctrl/Cmd+V) 및 드롭 지원 */}
+      {/* 새 코멘트 입력 — 이미지 붙여넣기(Ctrl/Cmd+V)·드롭, Alt+I 이미지 자산 첨부 지원 */}
+      <div style={styles.inputRow}>
       <textarea
         ref={draftRef}
-        style={styles.input}
+        style={{ ...styles.input, flex: 1, minWidth: 0 }}
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onPaste={handlePaste}
@@ -268,15 +602,26 @@ export default function SceneCommentEditor({ projectId, sceneId, comments, onCom
           void attachImages(imgs);
         }}
         onKeyDown={(e) => {
+          if (handleAssetShortcut(e)) return;
           if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             void handleAdd();
           }
         }}
         rows={2}
-        placeholder="편집 지시 남기기 (예: 컷을 더 짧게 / 이미지 붙여넣기 Ctrl+V)"
+        placeholder="편집 지시 남기기 (예: 컷을 더 짧게 / 이미지 붙여넣기 Ctrl+V · Alt+I: 이미지 자산)"
         disabled={busy}
       />
+      <button
+        style={styles.assetBtn}
+        title="이미지 자산에서 고르기 (Alt+I)"
+        onClick={() => void openAssetPicker()}
+        disabled={busy || uploading}
+      >
+        🖼 자산
+      </button>
+      </div>
+      {assetPicker}
 
       {/* 작성 중 붙임 이미지 — 번호가 본문의 [이미지N] 과 대응 */}
       {(draftImages.length > 0 || uploading) && (
@@ -346,6 +691,166 @@ export default function SceneCommentEditor({ projectId, sceneId, comments, onCom
     </div>
   );
 }
+
+/**
+ * #429 — 코멘트 레퍼런스용 이미지 자산 선택 팝업.
+ * YouTube 썸네일(youtube_role==="thumbnail")을 맨 위 묶음으로, 나머지는 "이미지 오버레이 자산".
+ * 클릭/Enter 로 선택, ↑↓ 이동, Esc 닫기.
+ */
+function ImageAssetPopup({
+  projectId,
+  assets,
+  loading,
+  onPick,
+  onClose,
+}: {
+  projectId: string;
+  assets: FootageAsset[];
+  loading: boolean;
+  onPick: (a: FootageAsset) => void;
+  onClose: () => void;
+}) {
+  const yt = assets.filter((a) => a.youtube_role === "thumbnail");
+  const rest = assets.filter((a) => a.youtube_role !== "thumbnail");
+  const ordered = [...yt, ...rest];
+  const [active, setActive] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    listRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (active >= ordered.length) setActive(Math.max(0, ordered.length - 1));
+  }, [ordered.length, active]);
+
+  useEffect(() => {
+    const el = listRef.current?.querySelector<HTMLElement>(`[data-idx="${active}"]`);
+    el?.scrollIntoView({ block: "nearest" });
+  }, [active]);
+
+  function onKeyDown(e: React.KeyboardEvent) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setActive((i) => Math.min(ordered.length - 1, i + 1));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setActive((i) => Math.max(0, i - 1));
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const a = ordered[active];
+      if (a) onPick(a);
+    }
+  }
+
+  const item = (a: FootageAsset, idx: number) => (
+    <button
+      key={a.asset_id}
+      data-idx={idx}
+      style={{ ...pop.item, ...(idx === active ? pop.itemActive : {}) }}
+      onMouseEnter={() => setActive(idx)}
+      onClick={() => onPick(a)}
+      title={a.filename}
+    >
+      <img
+        src={`/api/projects/${projectId}/footage/${encodeURIComponent(a.filename)}/thumbnail?w=160`}
+        alt=""
+        style={pop.thumb}
+        onError={(e) => { (e.currentTarget as HTMLImageElement).style.visibility = "hidden"; }}
+      />
+      <span style={pop.label}>{a.label || a.filename}</span>
+    </button>
+  );
+
+  return (
+    <div
+      style={pop.backdrop}
+      onClick={(e) => { e.stopPropagation(); onClose(); }}
+      onMouseDown={(e) => e.stopPropagation()}
+    >
+      <div style={pop.card} onClick={(e) => e.stopPropagation()}>
+        <div style={pop.header}>
+          <span>이미지 자산 첨부</span>
+          <button style={pop.close} onClick={onClose} aria-label="닫기" title="닫기 (Esc)">✕</button>
+        </div>
+        <div ref={listRef} tabIndex={0} style={pop.list} onKeyDown={onKeyDown} data-local-shortcuts="true">
+          {loading ? (
+            <div style={pop.empty}>불러오는 중…</div>
+          ) : ordered.length === 0 ? (
+            <div style={pop.empty}>footage 스튜디오에 등록된 이미지 자산이 없습니다.</div>
+          ) : (
+            <>
+              {yt.length > 0 && <div style={pop.group}>YouTube 썸네일</div>}
+              {yt.map((a, i) => item(a, i))}
+              {rest.length > 0 && yt.length > 0 && <div style={pop.group}>이미지 오버레이 자산</div>}
+              {rest.map((a, i) => item(a, yt.length + i))}
+            </>
+          )}
+        </div>
+        <div style={pop.hint}>클릭 또는 ↑↓ · Enter 로 첨부 · Esc 닫기</div>
+      </div>
+    </div>
+  );
+}
+
+const pop: Record<string, React.CSSProperties> = {
+  backdrop: {
+    position: "fixed",
+    inset: 0,
+    zIndex: 10000,
+    background: "rgba(0,0,0,0.5)",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 12,
+  },
+  card: {
+    width: 360,
+    maxWidth: "100%",
+    maxHeight: "70vh",
+    background: "#0f0f14",
+    border: "1px solid #2a2a3a",
+    borderRadius: 8,
+    display: "flex",
+    flexDirection: "column",
+    overflow: "hidden",
+  },
+  header: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    padding: "8px 10px",
+    color: "#38bdf8",
+    fontSize: 12,
+    fontWeight: 700,
+    borderBottom: "1px solid #2a2a3a",
+  },
+  close: { background: "transparent", border: "none", color: "#94a3b8", fontSize: 14, cursor: "pointer", minWidth: 32, minHeight: 32 },
+  list: { overflowY: "auto", padding: 6, display: "flex", flexDirection: "column", gap: 2, outline: "none" },
+  group: { color: "#64748b", fontSize: 10, fontWeight: 700, padding: "6px 4px 2px" },
+  item: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    background: "transparent",
+    border: "1px solid transparent",
+    borderRadius: 6,
+    padding: 4,
+    cursor: "pointer",
+    color: "#e2e8f0",
+    textAlign: "left",
+    minHeight: 44,
+  },
+  itemActive: { background: "#12202e", borderColor: "#1e3a5f" },
+  thumb: { width: 64, height: 36, objectFit: "cover", background: "#000", borderRadius: 3, flexShrink: 0 },
+  label: { fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 },
+  empty: { color: "#64748b", fontSize: 12, padding: 16, textAlign: "center" },
+  hint: { color: "#475569", fontSize: 10, padding: "6px 10px", borderTop: "1px solid #2a2a3a" },
+};
 
 const styles: Record<string, React.CSSProperties> = {
   container: {
@@ -430,6 +935,18 @@ const styles: Record<string, React.CSSProperties> = {
     fontFamily: "inherit",
     lineHeight: 1.5,
   },
+  inputRow: { display: "flex", gap: 4, alignItems: "stretch" },
+  assetBtn: {
+    flexShrink: 0,
+    background: "#16161e",
+    border: "1px solid #2a2a3a",
+    borderRadius: 6,
+    color: "#cbd5e1",
+    fontSize: 11,
+    padding: "0 8px",
+    cursor: "pointer",
+    whiteSpace: "nowrap",
+  },
   error: { color: "#f87171", fontSize: 11 },
   thumbRow: { display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" },
   savedThumbRow: { display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4 },
@@ -497,4 +1014,78 @@ const styles: Record<string, React.CSSProperties> = {
   },
   doneMeta: { color: "#475569", fontSize: 10 },
   doneNote: { color: "#7c8ba1", fontSize: 10, lineHeight: 1.5 },
+};
+
+// 모바일 검토 모드 전용 스타일 — 터치 대상 최소 40px.
+const m: Record<string, React.CSSProperties> = {
+  container: { display: "flex", flexDirection: "column", gap: 6, minWidth: 0 },
+  sectionToggle: {
+    display: "flex",
+    alignItems: "center",
+    gap: 6,
+    minHeight: 40,
+    padding: "0 4px",
+    background: "transparent",
+    border: "none",
+    color: "#94a3b8",
+    fontSize: 13,
+    fontWeight: 600,
+    textAlign: "left",
+    cursor: "pointer",
+  },
+  emptyHint: { color: "#64748b", fontSize: 12, padding: "0 4px 4px" },
+  openItem: { alignItems: "center", padding: "4px 4px 4px 10px" },
+  openBody: { fontSize: 14 },
+  iconBtn: {
+    minWidth: 40,
+    minHeight: 40,
+    background: "transparent",
+    border: "none",
+    color: "#94a3b8",
+    fontSize: 16,
+    cursor: "pointer",
+  },
+  touchBtn: { minHeight: 40, padding: "0 16px", fontSize: 14 },
+  textInput: { fontSize: 16, resize: "none", minWidth: 0 },
+  bar: {
+    position: "fixed",
+    left: 0,
+    right: 0,
+    zIndex: 20,
+    background: "#0b0b10",
+    borderTop: "1px solid #2a2a3a",
+    padding: "8px 8px calc(8px + env(safe-area-inset-bottom, 0px))",
+    display: "flex",
+    flexDirection: "column",
+    gap: 6,
+    boxSizing: "border-box",
+  },
+  barRow: { display: "flex", alignItems: "flex-end", gap: 4, minWidth: 0 },
+  barBtn: {
+    width: 40,
+    height: 40,
+    flexShrink: 0,
+    background: "#16161e",
+    border: "1px solid #2a2a3a",
+    borderRadius: 8,
+    color: "#e2e8f0",
+    fontSize: 17,
+    padding: 0,
+    cursor: "pointer",
+  },
+  barInput: { flex: 1, minHeight: 40, boxSizing: "border-box", padding: "9px 10px", lineHeight: 1.35 },
+  sendBtn: {
+    width: 44,
+    height: 40,
+    flexShrink: 0,
+    background: "#1d4ed8",
+    border: "none",
+    borderRadius: 8,
+    color: "#fff",
+    fontSize: 18,
+    fontWeight: 700,
+    cursor: "pointer",
+  },
+  sendBtnDisabled: { background: "#1e293b", color: "#475569", cursor: "default" },
+  thumbRemove: { fontSize: 12, lineHeight: "18px", padding: "0 6px" },
 };

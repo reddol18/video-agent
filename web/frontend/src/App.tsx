@@ -8,6 +8,7 @@ import BgmEditor from "./pages/BgmEditor";
 import { listProjects, deleteProject, getProject, createProject, duplicateProject, updateProject } from "./lib/project";
 import { useStore } from "./store";
 import { ui } from "./store/ui";
+import { useIsMobile } from "./hooks/useMediaQuery";
 import UiHost from "./components/UiHost";
 import { globalThemeCss } from "./styles/tokens";
 import type { Project } from "./types";
@@ -83,6 +84,8 @@ function AppInner() {
   // 멀티셀렉트로 선택된 project_id 집합. 카드 체크박스 + DnD 일괄 이동 대상.
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const { setProject, setSetupStep } = useStore();
+  // #427 — 폭 768px 이하에서는 홈 카드/버튼을 화면 폭에 맞춰 배치한다(데스크톱 스타일은 그대로).
+  const isMobile = useIsMobile();
 
   // 카드 드래그 중 화면 상/하단 가장자리에서 window 자동 스크롤(긴 리스트에서 뒤쪽 그룹 접근용).
   // 카드 드래그(DND_PROJECT_MIME)일 때만 발동 — 일반 스크롤은 방해하지 않음.
@@ -520,28 +523,33 @@ function AppInner() {
               onRename={(newName) => handleRename(p.project_id, newName)}
               onSetSeries={(s) => handleSetSeries(p.project_id, s)}
               inProgress={inProgress}
+              isMobile={isMobile}
             />
           ))}
         </SeriesGroupView>
       );
     });
 
-  return (
-    <div style={styles.container}>
-      <div style={styles.inner}>
-        <h1 style={styles.title}>🎬 video-agent 편집기</h1>
+  // #427 — 모바일 폭에서만 덧씌우는 스타일. 데스크톱에서는 빈 객체라 기존 스타일 그대로.
+  const mo = (st: React.CSSProperties): React.CSSProperties => (isMobile ? st : {});
+  const mobileTopBtn: React.CSSProperties = { flex: "1 1 calc(50% - 8px)", minHeight: 44, padding: "10px", fontSize: 14 };
 
-        <div style={styles.topRow}>
+  return (
+    <div style={{ ...styles.container, ...mo(styles.containerMobile) }}>
+      <div style={styles.inner}>
+        <h1 style={{ ...styles.title, ...mo(styles.titleMobile) }}>🎬 video-agent 편집기</h1>
+
+        <div style={{ ...styles.topRow, ...mo(styles.topRowMobile) }}>
           {/* #291 — 상단 4개 버튼에 hover tooltip 추가 */}
-          <button style={styles.newBtn} onClick={() => { setProjectId(null); setStudioProjectName(""); setSetupStep(1); setScreen("setup"); }} title="새 영상 프로젝트 만들기">
+          <button style={{ ...styles.newBtn, ...mo(mobileTopBtn) }} onClick={() => { setProjectId(null); setStudioProjectName(""); setSetupStep(1); setScreen("setup"); }} title="새 영상 프로젝트 만들기">
             + 새 프로젝트
           </button>
-          <button style={styles.studioBtn} onClick={handleNewStudio} title="재료 영상/이미지를 관리">
+          <button style={{ ...styles.studioBtn, ...mo(mobileTopBtn) }} onClick={handleNewStudio} title="재료 영상/이미지를 관리">
             footage 스튜디오
           </button>
           {/* #407 — 저장된 템플릿을 출발점으로 새 프로젝트를 만든다. */}
           <button
-            style={styles.studioBtn}
+            style={{ ...styles.studioBtn, ...mo(mobileTopBtn) }}
             onClick={() => setTemplatePickerOpen(true)}
             title="저장된 영상 구조 템플릿으로 새 프로젝트 만들기"
           >
@@ -549,7 +557,7 @@ function AppInner() {
           </button>
           {/* 빈 시리즈도 먼저 만들 수 있게 하는 진입점. */}
           <button
-            style={styles.studioBtn}
+            style={{ ...styles.studioBtn, ...mo(mobileTopBtn) }}
             onClick={handleCreateSeries}
             title="빈 시리즈를 먼저 만들고 나중에 프로젝트를 넣기"
           >
@@ -557,14 +565,14 @@ function AppInner() {
           </button>
           {/* 모든 프로젝트가 공유하는 효과음을 올리고 관리. */}
           <button
-            style={styles.studioBtn}
+            style={{ ...styles.studioBtn, ...mo(mobileTopBtn) }}
             onClick={() => setSfxLibraryOpen(true)}
             title="모든 프로젝트에서 쓸 효과음 올리기·관리"
           >
             🔊 효과음 라이브러리
           </button>
           {/* #298 — 자주 쓰지 않는 일회성 "가져오기"는 ⚙ 설정 메뉴 안으로 이동. */}
-          <button style={styles.settingsBtn} onClick={() => setScreen("settings")} title="설정">
+          <button style={{ ...styles.settingsBtn, ...mo(mobileTopBtn) }} onClick={() => setScreen("settings")} title="설정">
             ⚙
           </button>
         </div>
@@ -729,7 +737,7 @@ function SeriesGroupView({
 
 function ProjectCard({
   project, onResume, onDelete, onOpenStudio, onDuplicate, onRename, onSetSeries, knownSeries, inProgress,
-  selected, onToggleSelect, onDragStartCard,
+  selected, onToggleSelect, onDragStartCard, isMobile = false,
 }: {
   project: Project;
   onResume: () => void;
@@ -743,7 +751,10 @@ function ProjectCard({
   selected: boolean;
   onToggleSelect: () => void;
   onDragStartCard: () => void;
+  /** #427 — 모바일 폭이면 액션 버튼을 카드 아래 줄로 내려 화면 폭에 맞춘다. */
+  isMobile?: boolean;
 }) {
+  const mo = (st: React.CSSProperties): React.CSSProperties => (isMobile ? st : {});
   const matched = project.scenes.filter((s) => s.footage !== null).length;
   const total = project.scenes.length;
   const ttsReady = project.scenes.filter((s) => s.tts?.status === "ready").length;
@@ -822,8 +833,8 @@ function ProjectCard({
 
   return (
     <div
-      style={{ ...styles.card, ...(selected ? styles.cardSelected : {}) }}
-      draggable
+      style={{ ...styles.card, ...mo(styles.cardMobile), ...(selected ? styles.cardSelected : {}) }}
+      draggable={!isMobile}
       onDragStart={handleCardDragStart}
     >
       {/* 멀티셀렉트 체크박스 — DnD 없이도 선택은 항상 동작(접근성 폴백). */}
@@ -896,17 +907,17 @@ function ProjectCard({
           </div>
         )}
       </div>
-      <div style={styles.cardActions}>
-        <button style={styles.studioCardBtn} onClick={onOpenStudio} title="footage 스튜디오">
+      <div style={{ ...styles.cardActions, ...mo(styles.cardActionsMobile) }}>
+        <button style={{ ...styles.studioCardBtn, ...mo(styles.cardBtnMobile) }} onClick={onOpenStudio} title="footage 스튜디오">
           스튜디오
         </button>
-        <button style={styles.duplicateBtn} onClick={onDuplicate} title="footage 폴더를 공유하는 복제 프로젝트 생성">
+        <button style={{ ...styles.duplicateBtn, ...mo(styles.cardBtnMobile) }} onClick={onDuplicate} title="footage 폴더를 공유하는 복제 프로젝트 생성">
           복제
         </button>
-        <button style={styles.resumeBtn} onClick={onResume}>
+        <button style={{ ...styles.resumeBtn, ...mo(styles.cardBtnMobile) }} onClick={onResume}>
           {inProgress ? "이어서 매칭" : "편집 열기"}
         </button>
-        <button style={styles.deleteBtn} onClick={onDelete}>삭제</button>
+        <button style={{ ...styles.deleteBtn, ...mo(styles.cardBtnMobile) }} onClick={onDelete}>삭제</button>
       </div>
     </div>
   );
@@ -1079,6 +1090,13 @@ const styles: Record<string, React.CSSProperties> = {
   duplicateBtn: { padding: "8px 12px", background: "#1a1a2a", color: "#a5b4fc", border: "1px solid #2a2a4a", borderRadius: 7, cursor: "pointer", fontSize: 12 },
   resumeBtn: { padding: "8px 16px", background: "#6366f1", color: "#fff", border: "none", borderRadius: 7, cursor: "pointer", fontSize: 13 },
   deleteBtn: { padding: "8px 12px", background: "#2a1a1a", color: "#f87171", border: "1px solid #3a1a1a", borderRadius: 7, cursor: "pointer", fontSize: 13 },
+  // #427 — 모바일 폭(768px 이하) 전용 덧씌움 스타일.
+  containerMobile: { padding: "20px 12px", overflowX: "hidden" },
+  titleMobile: { fontSize: 22, marginBottom: 16 },
+  topRowMobile: { flexWrap: "wrap", gap: 8, marginBottom: 20 },
+  cardMobile: { flexWrap: "wrap", padding: "12px", gap: 10 },
+  cardActionsMobile: { width: "100%", flexWrap: "wrap", flexShrink: 1 },
+  cardBtnMobile: { flex: "1 1 0", minHeight: 40, minWidth: 0, padding: "8px 6px" },
   // #293 — URL 직접 진입 시 프로젝트 로딩/에러 오버레이.
   centerScreen: { minHeight: "100vh", background: "#0f0f0f", display: "flex", alignItems: "center", justifyContent: "center", padding: 24 },
   centerCard: { display: "flex", flexDirection: "column", alignItems: "center", textAlign: "center", maxWidth: 360 },
