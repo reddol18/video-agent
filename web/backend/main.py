@@ -35,6 +35,8 @@ from .routers import (
     series,
     scene_comments,
     youtube_import,
+    image_url_import,
+    publish,
 )
 
 app = FastAPI(title="video-agent web editor API")
@@ -77,6 +79,11 @@ app.include_router(series.router)
 app.include_router(scene_comments.router)
 # #429 — YouTube 주소로 푸티지(영상·썸네일) 가져오기. 진행률은 /ws/{task_id}.
 app.include_router(youtube_import.router)
+# 이미지 주소(URL)로 푸티지 이미지 가져오기 — 한 장씩 동기 처리, 여러 장은 프론트가 순차 호출.
+app.include_router(image_url_import.router)
+# #431 — 유튜브 업로드 준비(제목·설명·태그 + 썸네일). LLM 미호출 — 에이전트 큐 방식.
+app.include_router(publish.router)
+app.include_router(publish.pending_router)
 
 
 @app.websocket("/ws/{task_id}")

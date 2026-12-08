@@ -1,6 +1,7 @@
 from __future__ import annotations
 import asyncio
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,7 +17,8 @@ from src.utils.ffmpeg_utils import ffmpeg_bin, ffprobe_bin
 from ..models import BgmRenderRequest, RenderRequest
 from .. import state as store
 from ..speakers import resolve_segment_voice
-from ..ws.progress import create_task_id, push_sync, register_bg_task
+from ..ws.progress import create_task_id, discard_task, push_sync, register_bg_task
+from .. import render_jobs as _rj
 
 router = APIRouter(prefix="/api/projects", tags=["render"])
 
@@ -45,8 +47,20 @@ async def render(project_id: str, req: RenderRequest):
     if not matched:
         raise HTTPException(400, "footage가 있는 씬이 없습니다")
 
-    task_id = create_task_id()
-    _render_status[project_id] = {"task_id": task_id, "phase": 0, "status": "running"}
+    # #412 — 같은 프로젝트에 렌더가 이미 돌고 있으면 새 렌더를 막는다(진행 중 렌더로 이어 보기 안내).
+    _active = _rj.get_active(project_id)
+    if _active is not None:
+        raise HTTPException(409, {
+            "code": "RENDER_ALREADY_RUNNING",
+            "message": "이 프로젝트는 이미 렌더링 중입니다. 진행 중인 렌더를 이어서 보거나 중단한 뒤 다시 시작하세요.",
+            "task_id": _active.task_id,
+        })
+    if (_bgm_render_status.get(project_id) or {}).get("status") == "running":
+        raise HTTPException(409, {
+            "code": "RENDER_ALREADY_RUNNING",
+            "message": "이 프로젝트는 BGM 렌더가 진행 중입니다. 끝난 뒤 다시 시작하세요.",
+        })
+
     skip_subtitle = bool(getattr(req, "skip_subtitle", False))
     watermark = bool(getattr(req, "watermark", False))
     if watermark:
@@ -54,14 +68,36 @@ async def render(project_id: str, req: RenderRequest):
         from src.watermark import available as _wm_available
         ok, why = _wm_available()
         if not ok:
-            _render_status.pop(project_id, None)
             raise HTTPException(400, f"워터마크를 쓸 수 없습니다: {why}")
+
+    task_id = create_task_id()
+    job = _rj.start_job(project_id, task_id, watermark=watermark)
+    if job is None:
+        # 위 확인과 이 사이에 다른 요청이 먼저 시작한 경우. 방금 만든 채널은 쓰이지 않으므로 버린다.
+        discard_task(task_id)
+        _cur = _rj.get_active(project_id)
+        raise HTTPException(409, {
+            "code": "RENDER_ALREADY_RUNNING",
+            "message": "이 프로젝트는 이미 렌더링 중입니다.",
+            "task_id": _cur.task_id if _cur else None,
+        })
+    _render_status[project_id] = {"task_id": task_id, "phase": 0, "status": "running"}
 
     async def _run():
         loop = asyncio.get_event_loop()
         try:
-            await loop.run_in_executor(None, _do_render, project_id, task_id, skip_subtitle, watermark)
-        except Exception as e:
+            await loop.run_in_executor(
+                None, _rj.run_in_job, job, _do_render, project_id, task_id, skip_subtitle, watermark,
+            )
+        except BaseException as e:  # noqa: BLE001 — RenderCancelled 포함
+            if isinstance(e, asyncio.CancelledError):
+                job.status = "error"
+                raise
+            if not isinstance(e, Exception):
+                # _do_render 가 RenderCancelled 를 처리하므로 여기까지 오는 일은 없어야 한다.
+                job.status = "cancelled"
+                return
+            job.status = "error"
             # 백그라운드 실행 중 예외는 silently 사라지지 않도록 status에 기록.
             import traceback
             tb = traceback.format_exc()
@@ -76,10 +112,91 @@ async def render(project_id: str, req: RenderRequest):
                                     "message": f"렌더링 중 예외: {e}"})
             except Exception:
                 pass
+        finally:
+            # _do_render 가 상태를 확정하지 못하고 끝난 경우(조기 return 등) 활성 상태가 남지 않게.
+            if job.active:
+                job.status = "cancelled" if job.cancel_requested else "error"
 
     task = asyncio.create_task(_run())
     register_bg_task(task_id, task)
     return {"task_id": task_id}
+
+
+# ── #412 — 활성 렌더 조회 · 중단 · 일시정지/재개 ─────────────────────────────
+
+@router.get("/{project_id}/render/active")
+def render_active(project_id: str):
+    """진행 중(실행·일시정지·중단 처리 중)인 렌더. 없으면 {"active": false}."""
+    job = _rj.get_active(project_id)
+    if job is None:
+        return {"active": False, "task_id": None, "status": "idle"}
+    return job.to_dict()
+
+
+@router.post("/{project_id}/render/cancel")
+def render_cancel(project_id: str):
+    job = _rj.get_active(project_id)
+    if job is None:
+        raise HTTPException(409, "진행 중인 렌더가 없습니다")
+    job.request_cancel()
+    try:
+        push_sync(job.task_id, {
+            "type": "progress", "task_id": job.task_id, "phase": "render",
+            "current": _last_current(job.task_id), "total": 5,
+            "message": "중단하는 중...", "item": "", "render_state": "cancelling",
+        })
+    except Exception:
+        pass
+    return job.to_dict()
+
+
+@router.post("/{project_id}/render/pause")
+def render_pause(project_id: str):
+    job = _rj.get_active(project_id)
+    if job is None:
+        raise HTTPException(409, "진행 중인 렌더가 없습니다")
+    if job.cancel_requested:
+        raise HTTPException(409, "중단 처리 중입니다")
+    job.request_pause()
+    try:
+        push_sync(job.task_id, {
+            "type": "progress", "task_id": job.task_id, "phase": "render",
+            "current": _last_current(job.task_id), "total": 5,
+            "message": "일시정지 요청됨 — 현재 작업 단위가 끝나면 멈춥니다",
+            "item": "", "render_state": "pause_requested",
+        })
+    except Exception:
+        pass
+    return job.to_dict()
+
+
+@router.post("/{project_id}/render/resume")
+def render_resume(project_id: str):
+    job = _rj.get_active(project_id)
+    if job is None:
+        raise HTTPException(409, "진행 중인 렌더가 없습니다")
+    was_waiting = job.pause_requested and job.status != "paused"
+    job.request_resume()
+    if was_waiting:
+        # 아직 멈추기 전이었다면 요청만 취소된 것 — 재개 알림을 보낸다.
+        try:
+            push_sync(job.task_id, {
+                "type": "progress", "task_id": job.task_id, "phase": "render",
+                "current": _last_current(job.task_id), "total": 5,
+                "message": "렌더링 계속 진행", "item": "", "render_state": "running",
+            })
+        except Exception:
+            pass
+    return job.to_dict()
+
+
+def _last_current(task_id: str) -> float:
+    from ..ws.progress import last_message
+    m = last_message(task_id) or {}
+    try:
+        return float(m.get("current", 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 @router.get("/{project_id}/render/status")
@@ -537,13 +654,30 @@ async def render_bgm(project_id: str, req: BgmRenderRequest):
         raise HTTPException(404)
     if not (p.bgm_tracks or []):
         raise HTTPException(400, "BGM 트랙이 없습니다")
+    if _rj.get_active(project_id) is not None:
+        # #412 — 본 렌더가 도는 중에 BGM 렌더(내부에서 본 렌더를 다시 돌 수 있음)를 겹치지 않는다.
+        raise HTTPException(409, "이 프로젝트는 렌더링 중입니다. 끝난 뒤 다시 시도하세요.")
 
     task_id = create_task_id()
     _bgm_render_status[project_id] = {"task_id": task_id, "status": "running"}
 
     async def _run():
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, _do_bgm_render, project_id, task_id)
+        try:
+            await loop.run_in_executor(None, _do_bgm_render, project_id, task_id)
+        except Exception as e:  # noqa: BLE001
+            print(f"[render-bgm] 예외로 종료: {e}", flush=True)
+            push_sync(task_id, {"type": "error", "task_id": task_id,
+                                "code": "BGM_RENDER_EXCEPTION", "message": f"BGM 렌더 중 예외: {e}"})
+        finally:
+            # #412 — 본 렌더가 BGM 렌더 "running" 이면 409 로 막히므로, 상태를 확정하지 못하고
+            # 끝난 경우(예외·조기 return) running 이 남지 않게 error 로 확정한다.
+            cur = _bgm_render_status.get(project_id) or {}
+            if cur.get("task_id") == task_id and cur.get("status") == "running":
+                _bgm_render_status[project_id] = {
+                    "task_id": task_id, "status": "error",
+                    "error": "BGM 렌더가 완료 상태를 남기지 못하고 끝났습니다.",
+                }
 
     task = asyncio.create_task(_run())
     register_bg_task(task_id, task)
@@ -573,7 +707,288 @@ def _log(msg: str) -> None:
     print(f"[render] {msg}", flush=True, file=sys.stderr)
 
 
+class _RenderProgress:
+    """#430 — 전체 렌더 진행률 보고기.
+
+    기존 계약(phase="render", current/total=5, 소수 current 허용)을 유지하되 내부는 0~100% 로
+    다룬다(current = pct/20). 규칙:
+      - 단조 증가: 보고값은 절대 줄지 않는다.
+      - 1% 이상 오를 때만 push(이벤트 폭주 방지). 메시지만 바뀐 경우는 2초 간격으로 허용.
+      - 긴 불투명 구간(클립 연결·오디오 믹스 등)에서 30초 넘게 멈춰 보이지 않도록, 10초 동안
+        갱신이 없으면 1%씩 끌어올린다. 단 현재 단계 끝-0.5% 와 실제 진행+3% 를 넘지 않는다.
+      - 모든 push 는 예외를 삼킨다 — 진행 보고 실패가 렌더를 깨지 않는다.
+    """
+
+    _CREEP_IDLE_SEC = 10.0
+    _CREEP_STEP = 1.0
+    _CREEP_AHEAD_MAX = 3.0
+
+    def __init__(self, task_id: str, job: "_rj.RenderJob | None" = None) -> None:
+        import threading
+        import time
+        self._time = time
+        self.task_id = task_id
+        # #412 — 중단/일시정지 체크포인트. job 이 없으면(BGM 렌더 경유 등) 아무것도 하지 않는다.
+        self.job = job
+        # False 인 구간(워터마크 포함 최종 합성)은 일시정지를 단계가 끝난 뒤로 미룬다(중단은 즉시).
+        self.pausable = True
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: "threading.Thread | None" = None
+        self._threading = threading
+        self.pct = 0.0          # 보고된(단조) 값
+        self.real = 0.0         # 실제 측정 진행 값
+        self.stage_end = 100.0
+        self.msg = ""
+        self._sent_pct = -100.0
+        self._sent_msg: str | None = None
+        self._last_push = 0.0
+        self._last_change = time.monotonic()
+
+    def _push(self) -> None:
+        try:
+            push_sync(self.task_id, {
+                "type": "progress", "task_id": self.task_id, "phase": "render",
+                "current": round(self.pct / 20.0, 4), "total": 5,
+                "message": self.msg, "item": "",
+            })
+        except Exception:
+            pass
+        self._sent_pct = self.pct
+        self._sent_msg = self.msg
+        self._last_push = self._time.monotonic()
+
+    def update(self, pct: float, msg: str | None = None, force: bool = False) -> None:
+        try:
+            with self._lock:
+                pct = max(0.0, min(100.0, float(pct)))
+                if pct > self.real:
+                    self.real = pct
+                if pct > self.pct:
+                    self.pct = pct
+                    self._last_change = self._time.monotonic()
+                if msg is not None:
+                    self.msg = msg
+                now = self._time.monotonic()
+                if (force or self.pct - self._sent_pct >= 1.0
+                        or (self.msg != self._sent_msg and now - self._last_push >= 2.0)):
+                    self._push()
+        except Exception:
+            pass
+
+    def _on_pause(self) -> None:
+        with self._lock:
+            self._push_state("일시정지됨 — 재개를 누르면 이어서 진행합니다", "paused")
+
+    def _on_resume(self) -> None:
+        with self._lock:
+            self._last_change = self._time.monotonic()
+            self._push_state(self.msg or "렌더링 재개", "running")
+
+    def _push_state(self, message: str, state: str) -> None:
+        try:
+            push_sync(self.task_id, {
+                "type": "progress", "task_id": self.task_id, "phase": "render",
+                "current": round(self.pct / 20.0, 4), "total": 5,
+                "message": message, "item": "", "render_state": state,
+            })
+        except Exception:
+            pass
+
+    def checkpoint(self) -> None:
+        """#412 — 중단이면 RenderCancelled(BaseException), 일시정지면 재개까지 대기."""
+        job = self.job
+        if job is None:
+            return
+        job.checkpoint(pausable=self.pausable, on_pause=self._on_pause, on_resume=self._on_resume)
+
+    def stage(self, start: float, end: float, msg: str) -> None:
+        """새 단계 진입 — [start, end] 구간을 이 단계가 채운다."""
+        self.checkpoint()
+        if self.job is not None:
+            self.job.stage = msg
+        try:
+            with self._lock:
+                self.stage_end = max(start, end)
+        except Exception:
+            pass
+        self.update(start, msg, force=True)
+
+    def sub(self, start: float, end: float):
+        """frac(0~1) → [start, end] 매핑 콜백 반환. (frac, msg=None) 시그니처.
+
+        #412 — 호출 지점(씬·작업 단위 경계)이 중단/일시정지 체크포인트를 겸한다.
+        RenderCancelled 는 BaseException 이라 호출부의 ``except Exception`` 에 삼켜지지 않는다.
+        """
+        def _cb(frac: float, msg: str | None = None) -> None:
+            self.checkpoint()
+            try:
+                f = max(0.0, min(1.0, float(frac)))
+            except Exception:
+                return
+            self.update(start + (end - start) * f, msg)
+        return _cb
+
+    def _tick(self) -> None:
+        while not self._stop.wait(2.0):
+            try:
+                if self.job is not None and self.job.status == "paused":
+                    # 일시정지 중에는 진행 바를 끌어올리지 않는다.
+                    continue
+                with self._lock:
+                    now = self._time.monotonic()
+                    if now - self._last_change < self._CREEP_IDLE_SEC:
+                        continue
+                    ceiling = min(self.stage_end - 0.5, self.real + self._CREEP_AHEAD_MAX)
+                    nxt = min(self.pct + self._CREEP_STEP, ceiling)
+                    if nxt - self.pct >= 0.999:
+                        self.pct = nxt
+                        self._last_change = now
+                        self._push()
+            except Exception:
+                pass
+
+    def start(self) -> None:
+        try:
+            if self._thread is None:
+                self._thread = self._threading.Thread(target=self._tick, daemon=True)
+                self._thread.start()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        try:
+            self._stop.set()
+            if self._thread is not None:
+                self._thread.join(timeout=3.0)
+        except Exception:
+            pass
+
+
+# #412 — 렌더 시작 시 지우던 이전 산출물. 중단 시 되돌릴 수 있도록 지우는 대신 잠시 옮겨 둔다.
+_PREV_OUTPUT_NAMES = ("muted_output.mp4", "final_output.mp4", "final_output.sbv", "final_with_bgm.mp4")
+_PREV_BACKUP_DIR = ".render_prev"
+# 보관 후에도 이만큼 디스크 여유가 남을 때만 이전 산출물을 보관한다(렌더 중간 산출물 공간 확보).
+_PREV_KEEP_MIN_FREE = 8 * 1024 ** 3
+# 중단 시 정리할 이번 렌더의 중간 산출물(output/ 기준). 렌더 시작 이후 수정된 것만 지운다.
+_PARTIAL_OUTPUT_NAMES = (
+    "muted_output_wm.mp4", "muted_output_wm.progress.txt",
+    "narration/_narr_mixed.wav", "narration/_src_mixed.wav",
+    "final_output.fcpxml",
+)
+
+
+def _stash_prev_outputs(output_dir: Path) -> Path:
+    """이전 산출물을 output/.render_prev/ 로 옮긴다. 옮기지 못하면 기존처럼 삭제를 시도."""
+    bdir = output_dir / _PREV_BACKUP_DIR
+    # 이전 렌더가 서버 종료 등으로 정리 못 하고 남긴 보관본은 버린다(중단 시 엉뚱한 옛 파일 복원 방지).
+    _drop_prev_outputs(bdir)
+    # 디스크 여유가 부족하면 보관하지 않고 기존처럼 바로 지운다 — 렌더 중 이전 산출물만큼
+    # 공간을 더 묶어 두면 디스크 부족으로 렌더가 실패할 수 있다(이 경우 중단해도 복원 없음).
+    keep = True
+    try:
+        prev_total = sum((output_dir / n).stat().st_size for n in _PREV_OUTPUT_NAMES
+                         if (output_dir / n).exists())
+        free = shutil.disk_usage(output_dir).free
+        if prev_total and free - prev_total < _PREV_KEEP_MIN_FREE:
+            keep = False
+            _log(f"[render] 디스크 여유 {free / 1e9:.1f}GB — 이전 산출물을 보관하지 않고 삭제합니다")
+    except OSError:
+        pass
+    if keep:
+        try:
+            bdir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    for name in _PREV_OUTPUT_NAMES:
+        src = output_dir / name
+        if not src.exists():
+            continue
+        try:
+            if not keep:
+                raise OSError("no-keep")
+            os.replace(src, bdir / name)
+        except OSError:
+            try:
+                src.unlink()
+            except OSError:
+                pass
+    return bdir
+
+
+def _drop_prev_outputs(bdir: Path) -> None:
+    """정상 완료·오류 — 옮겨 둔 이전 산출물을 버린다(기존 '시작 시 삭제'와 같은 결과)."""
+    for name in _PREV_OUTPUT_NAMES:
+        try:
+            (bdir / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        bdir.rmdir()
+    except OSError:
+        pass
+
+
+def _restore_prev_outputs(output_dir: Path, bdir: Path, started_at: float) -> None:
+    """중단 — 이번 렌더가 만든 반쯤 된 산출물을 지우고 이전 산출물을 되돌린다."""
+    for name in _PREV_OUTPUT_NAMES:
+        cur = output_dir / name
+        prev = bdir / name
+        try:
+            if prev.exists():
+                os.replace(prev, cur)
+            elif cur.exists() and cur.stat().st_mtime >= started_at - 1.0:
+                cur.unlink()
+        except OSError as e:
+            _log(f"[cancel] {name} 복원/정리 실패: {e}")
+    for rel in _PARTIAL_OUTPUT_NAMES:
+        f = output_dir / rel
+        try:
+            if f.exists() and f.stat().st_mtime >= started_at - 1.0:
+                f.unlink()
+        except OSError as e:
+            _log(f"[cancel] {rel} 정리 실패: {e}")
+    try:
+        bdir.rmdir()
+    except OSError:
+        pass
+
+
 def _do_render(project_id: str, task_id: str, skip_subtitle: bool = False, watermark: bool = False):
+    """#412 — 렌더 본체(_do_render_inner)를 감싸 중단 처리·이전 산출물 보존을 담당한다.
+
+    정상/오류 경로의 결과는 기존과 같다(이전 산출물은 지워진 상태). 중단 시에만 이번 렌더의
+    중간 산출물을 지우고 이전 final_output 등을 되돌린다.
+    """
+    import time as _time_wrap
+    job = _rj.current_job()
+    started_at = job.started_at if job is not None else _time_wrap.time()
+    output_dir = store.get_output_dir(project_id)
+    bdir = _stash_prev_outputs(output_dir)
+    try:
+        _do_render_inner(project_id, task_id, skip_subtitle, watermark)
+    except _rj.RenderCancelled:
+        _log(f"사용자 중단 — project_id={project_id}")
+        if job is not None:
+            job.kill_procs()
+        _restore_prev_outputs(output_dir, bdir, started_at)
+        _render_status[project_id] = {"task_id": task_id, "phase": -1, "status": "cancelled"}
+        if job is not None:
+            job.status = "cancelled"
+        push_sync(task_id, {"type": "error", "task_id": task_id, "code": "RENDER_CANCELLED",
+                            "message": "렌더링을 중단했습니다. 이전 결과물은 그대로 남아 있습니다."})
+        return
+    except Exception:
+        # 처리되지 않은 예외 — 기존(시작 시 삭제)과 같은 결과가 되도록 보관본을 버리고 다시 던진다.
+        _drop_prev_outputs(bdir)
+        raise
+    _drop_prev_outputs(bdir)
+    if job is not None:
+        st = (_render_status.get(project_id) or {}).get("status")
+        job.status = "done" if st == "done" else "error"
+
+
+def _do_render_inner(project_id: str, task_id: str, skip_subtitle: bool = False, watermark: bool = False):
     """웹 프로젝트 상태를 기반으로 기존 파이프라인 실행.
 
     TTS WAV가 모든 씬에 대해 이미 존재하면 Phase 4(TTS 생성)를 건너뛰고
@@ -622,8 +1037,19 @@ def _do_render(project_id: str, task_id: str, skip_subtitle: bool = False, water
 
     # ── Step 1: clip_selection.json 생성 ──────────────────────────────────
     _log("Step 1: clip_selection.json 생성 중...")
-    push_sync(task_id, {"type": "progress", "task_id": task_id, "phase": "render",
-                        "current": 0, "total": 5, "message": "clip_selection.json 생성 중...", "item": ""})
+    # #430 — 단계 가중치(%). 실측(77씬, 8분 9초 결과): clip_editor 745초, final_composer 458초 중
+    # 워터마크 438초 → 워터마크 켜면 편집 ≈62% · 워터마크 ≈36%, 끄면 최종 합성은 수십 초라 편집에 몰아준다.
+    if watermark:
+        _W_TTS = (1.0, 3.0)
+        _W_EDIT = (3.0, 63.0)
+        _W_FINAL = (63.0, 98.0)
+    else:
+        _W_TTS = (1.0, 3.0)
+        _W_EDIT = (3.0, 93.0)
+        _W_FINAL = (93.0, 98.0)
+    _W_FCPXML = (98.0, 100.0)
+    _prog = _RenderProgress(task_id, _rj.current_job())
+    _prog.stage(0.0, _W_TTS[0], "clip_selection.json 생성 중...")
 
     footage_dir = Path(p.footage_dir) if p.footage_dir else store.get_output_dir(project_id).parent / "footage"
 
@@ -976,6 +1402,7 @@ def _do_render(project_id: str, task_id: str, skip_subtitle: bool = False, water
     project_data_dir = str(cache_dir.parent)  # web/data/{project_id}/
 
     try:
+        _prog.start()
         # cwd 변경 전에 .env 로드 + GOOGLE_APPLICATION_CREDENTIALS 절대경로 정규화.
         # 이유:
         #  - 백엔드(uvicorn) 자체는 .env를 자동 로드하지 않아 import 시점까지 env가 비어 있을 수 있다.
@@ -1003,16 +1430,15 @@ def _do_render(project_id: str, task_id: str, skip_subtitle: bool = False, water
         _log(f"Step 2: TTS 확인 — unsynced={unsynced_scene_ids}")
         if all_synced:
             _log("Step 2: 모든 TTS 최신 상태 — 생략")
-            push_sync(task_id, {"type": "progress", "task_id": task_id, "phase": "render",
-                                "current": 1, "total": 5,
-                                "message": "모든 TTS 최신 상태 — Phase 4 생략", "item": ""})
+            _prog.stage(_W_TTS[0], _W_TTS[1], "모든 TTS 최신 상태 — Phase 4 생략")
         else:
-            push_sync(task_id, {"type": "progress", "task_id": task_id, "phase": "render",
-                                "current": 1, "total": 5,
-                                "message": f"TTS 재생성 중: {len(unsynced_scene_ids)}개 씬", "item": ""})
+            _prog.stage(_W_TTS[0], _W_TTS[1], f"TTS 재생성 중: {len(unsynced_scene_ids)}개 씬")
+            _tts_cb = _prog.sub(_W_TTS[0], _W_TTS[1])
             from src.narration_generator import _tts as tts_synthesize
             from ..models import TtsMeta
-            for scene_id in unsynced_scene_ids:
+            for _tts_i, scene_id in enumerate(unsynced_scene_ids):
+                _tts_cb(_tts_i / max(1, len(unsynced_scene_ids)),
+                        f"TTS 재생성 중: 씬 {scene_id} ({_tts_i}/{len(unsynced_scene_ids)})")
                 _log(f"  TTS 생성: 씬 {scene_id}")
                 scene = next(s for s in p.scenes if s.scene_id == scene_id)
                 # #382 — 씬의 각 segment 마다 WAV 생성. 빈 텍스트는 스킵.
@@ -1118,28 +1544,14 @@ def _do_render(project_id: str, task_id: str, skip_subtitle: bool = False, water
 
         # ── Step 4: Phase 5 (영상 편집) ───────────────────────────────────
         _log("Step 4: clip_editor 시작")
-        push_sync(task_id, {"type": "progress", "task_id": task_id, "phase": "render",
-                            "current": 2, "total": 5, "message": "영상 편집 중 (clip_editor)...", "item": ""})
+        _prog.stage(_W_EDIT[0], _W_EDIT[1], "영상 편집 중 (clip_editor)...")
         from src.clip_editor import run as clip_editor_run
         import time as _time_phase5
         _t5_start = _time_phase5.monotonic()
 
-        # clip_editor 는 렌더에서 가장 오래 걸리는 단계라 씬별 진행을 전달한다.
-        # 전체 진행 바(phase="render", total=5)와 일관되게, 이 단계는 구간 [2, 3] 을
-        # 채운다: current = 2 + (done/씬수) → 40%~60% 를 씬 단위로 매끄럽게 진행.
-        # (기존 total=5 스킴 그대로라 프론트 변경 없이 역행/점프 없이 채워진다.)
-        def _clip_editor_progress(done: int, total: int, sid) -> None:
-            frac = (done / total) if total > 0 else 0.0
-            if sid is not None:
-                msg = f"영상 편집 중: 씬 {sid} ({done}/{total})"
-            else:
-                msg = f"영상 편집 완료 ({done}/{total})"
-            push_sync(task_id, {
-                "type": "progress", "task_id": task_id, "phase": "render",
-                "current": 2 + frac, "total": 5, "message": msg, "item": "",
-            })
-
-        clip_editor_run(force=True, progress_cb=_clip_editor_progress)
+        # #430 — clip_editor 는 (frac 0~1, 메시지) 로 세부 진행(씬 자르기 → 후처리 → 클립 연결)을
+        # 보고한다. 이 단계 구간 _W_EDIT 에 선형 매핑.
+        clip_editor_run(force=True, progress_frac_cb=_prog.sub(_W_EDIT[0], _W_EDIT[1]))
         _phase5_cpu_sec = _time_phase5.monotonic() - _t5_start
         _log(f"Step 4 완료: clip_editor ({_phase5_cpu_sec:.1f}s)")
 
@@ -1155,8 +1567,7 @@ def _do_render(project_id: str, task_id: str, skip_subtitle: bool = False, water
 
         # ── Step 5: Phase 6 (최종 합성) ───────────────────────────────────
         _log("Step 5: final_composer 시작")
-        push_sync(task_id, {"type": "progress", "task_id": task_id, "phase": "render",
-                            "current": 3, "total": 5, "message": "최종 합성 중 (final_composer)...", "item": ""})
+        _prog.stage(_W_FINAL[0], _W_FINAL[1], "최종 합성 중 (final_composer)...")
 
         # ── #290 — 오버레이 SFX 엔트리 수집 ───────────────────────────────
         # 각 씬의 텍스트/도형/그래픽 오버레이 중 sfx_asset_id가 지정된 것만 모은다.
@@ -1317,10 +1728,15 @@ def _do_render(project_id: str, task_id: str, skip_subtitle: bool = False, water
         import time as _time_phase6
         _t6_start = _time_phase6.monotonic()
         if watermark:
-            push_sync(task_id, {"type": "progress", "task_id": task_id, "phase": "render",
-                                "current": 3, "total": 5,
-                                "message": "최종 합성 + 비가시 워터마크 삽입 중 (수 분 더 걸립니다)...", "item": ""})
-        final_run(force=True, sfx_entries=sfx_entries, watermark=watermark)
+            _prog.update(_W_FINAL[0], "최종 합성 + 비가시 워터마크 삽입 중 (수 분 더 걸립니다)...", force=True)
+            # #412 — 워터마크 파이프라인(디코더→필터→인코더)은 중간에 멈출 수 없어,
+            # 이 단계의 일시정지는 단계가 끝난 뒤(다음 체크포인트)로 미룬다. 중단은 즉시 처리.
+            _prog.pausable = False
+        try:
+            final_run(force=True, sfx_entries=sfx_entries, watermark=watermark,
+                      progress_frac_cb=_prog.sub(_W_FINAL[0], _W_FINAL[1]))
+        finally:
+            _prog.pausable = True
         _phase6_cpu_sec = _time_phase6.monotonic() - _t6_start
         _log(f"Step 5 완료: final_composer ({_phase6_cpu_sec:.1f}s)")
 
@@ -1336,8 +1752,7 @@ def _do_render(project_id: str, task_id: str, skip_subtitle: bool = False, water
 
         # ── Step 6: FCPXML 생성 ───────────────────────────────────────────
         _log("Step 6: FCPXML 생성")
-        push_sync(task_id, {"type": "progress", "task_id": task_id, "phase": "render",
-                            "current": 4, "total": 5, "message": "FCPXML 타임라인 생성 중...", "item": ""})
+        _prog.stage(_W_FCPXML[0], _W_FCPXML[1], "FCPXML 타임라인 생성 중...")
         try:
             from src import fcpxml_generator
             # fcpxml_generator.run 은 project_root 인자를 받지 않는다 — CWD 기준으로 cache/output 을 읽으므로
@@ -1354,10 +1769,16 @@ def _do_render(project_id: str, task_id: str, skip_subtitle: bool = False, water
             "task_id": task_id, "phase": 6, "status": "done",
             "output_file": final_output,
         }
+        _prog.close()  # 완료 이벤트 뒤에 진행 이벤트가 끼지 않도록 먼저 멈춘다
         push_sync(task_id, {"type": "complete", "task_id": task_id,
                             "summary": {"total": 5, "success": 5, "failed": 0}})
 
     except Exception as e:
+        _prog.close()
+        # #412 — 중단 요청 뒤 종료된 자식 프로세스 때문에 난 오류는 '오류'가 아니라 '중단'이다.
+        _cj = _rj.current_job()
+        if _cj is not None and _cj.cancel_requested:
+            raise _rj.RenderCancelled() from e
         import traceback as _tb
         full = _tb.format_exc()
         print(f"[RENDER ERROR] {e}\n{full}", flush=True)
@@ -1366,4 +1787,5 @@ def _do_render(project_id: str, task_id: str, skip_subtitle: bool = False, water
         push_sync(task_id, {"type": "error", "task_id": task_id,
                             "code": "RENDER_FAILED", "message": f"{e}\n\n{full}"})
     finally:
+        _prog.close()
         os.chdir(old_cwd)

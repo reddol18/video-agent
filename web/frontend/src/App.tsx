@@ -5,6 +5,7 @@ import Settings from "./pages/Settings";
 import Studio from "./pages/Studio";
 import Migrate from "./pages/Migrate";
 import BgmEditor from "./pages/BgmEditor";
+import Publish from "./pages/Publish";
 import { listProjects, deleteProject, getProject, createProject, duplicateProject, updateProject } from "./lib/project";
 import { useStore } from "./store";
 import { ui } from "./store/ui";
@@ -28,8 +29,9 @@ import {
 } from "./api/client";
 
 // #289 — bgm 화면 추가 (Editor에서 렌더 완료 후 진입).
-type Screen = "home" | "setup" | "editor" | "settings" | "studio" | "migrate" | "bgm";
-const VALID_SCREENS: Screen[] = ["home", "setup", "editor", "settings", "studio", "migrate", "bgm"];
+// #431 — publish: 유튜브 업로드 준비(제목·설명·태그 + 썸네일). Editor 에서 진입.
+type Screen = "home" | "setup" | "editor" | "settings" | "studio" | "migrate" | "bgm" | "publish";
+const VALID_SCREENS: Screen[] = ["home", "setup", "editor", "settings", "studio", "migrate", "bgm", "publish"];
 
 // URL 쿼리스트링과 화면 state를 양방향 동기화한다.
 // 새로고침 시에도 같은 화면 복원, 브라우저 뒤로가기/앞으로가기도 동작.
@@ -436,6 +438,18 @@ function AppInner() {
         onBack={() => setScreen("home")}
         onOpenStudio={(assetId) => handleOpenStudio(projectId, editorProject?.name ?? "", assetId)}
         onOpenBgm={() => setScreen("bgm")}
+        onOpenPublish={() => setScreen("publish")}
+      />
+    );
+  }
+
+  // #431 — 유튜브 업로드 준비 화면.
+  if (screen === "publish" && projectId) {
+    return (
+      <Publish
+        projectId={projectId}
+        projectName={useStore.getState().project?.name}
+        onBack={() => setScreen("editor")}
       />
     );
   }

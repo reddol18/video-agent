@@ -2,7 +2,8 @@
  * MobileReviewView — 모바일(폭 768px 이하) 전용 "검토 모드" 화면.
  *
  * 모바일에서 하는 일은 하나로 정해져 있다: 씬을 하나씩 넘기며 → 미리보기를 확인하고 →
- * 편집 지시(코멘트)를 남긴다. 본격 편집(나레이션·효과·텍스트·SFX·BGM·렌더·TTS)은 데스크톱 전용.
+ * 편집 지시(코멘트)를 남긴다. 본격 편집(효과·텍스트·SFX·BGM·렌더)은 데스크톱 전용
+ * (나레이션 수정·씬 TTS·자동 시간 맞춤만 예외 — 아래 #432 참고).
  *
  * 상태·API 는 데스크톱 편집기와 같은 것을 쓴다.
  *  - 선택 씬: zustand store 의 selectedSceneId / selectScene
@@ -10,14 +11,30 @@
  *  - 편집 지시: SceneCommentEditor(모바일 배치 옵션) — 코멘트 API·이미지 첨부 흐름 그대로.
  *  - 서버의 바깥 변경 반영: 상위(Editor)가 넘겨 준 syncFromServer 로 주기 동기화.
  *
- * 모바일은 씬 데이터를 고치지 않으므로, 데스크톱 미리보기 경로의 register/patchScene/footage 업로드
- * 왕복 없이 서버에 있는 상태 그대로 미리보기를 요청한다.
+ * 미리보기는 데스크톱 미리보기 경로의 register/patchScene/footage 업로드 왕복 없이 서버에 있는 상태
+ * 그대로 요청한다.
+ *
+ * 예외(#432): 나레이션을 길게 누르면 수정 다이얼로그가 열려 나레이션 저장 / TTS 다시 만들기 /
+ * 자동 시간 맞춤 / 한 번에 하기를 할 수 있다. 이 세 동작은 데스크톱 씬 카드와 같은 공용 함수
+ * (lib/sceneNarrationOps.ts)로 서버에 씬 단위(patchScene · generateTts)로만 반영한다.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "../store";
 import { ui } from "../store/ui";
 import type { SceneCard, SceneComment } from "../types";
 import { getScenePreview, renderOutputUrl } from "../api/client";
+import { useWs } from "../hooks/useWs";
+import {
+  invalidateScenePreview,
+  persistSceneNarration,
+  sceneHasNarrationText,
+  startSceneTtsRegen,
+  refreshSceneTtsFromServer,
+  planSceneAutoFit,
+  applySceneAutoFitPatch,
+  fetchServerFootage,
+} from "../lib/sceneNarrationOps";
+import MobileNarrationEditDialog from "./MobileNarrationEditDialog";
 import {
   take as takePrefetched,
   start as startPrefetch,
@@ -49,6 +66,10 @@ function readQuality(): PreviewQuality {
 }
 const SWIPE_MIN_PX = 50;
 const STRIP_BLOCK_MIN_PX = 8;
+// 나레이션 길게 누르기(#432) — 이 시간 이상 누르면 수정 다이얼로그, 짧게 누르면 기존 펼치기/접기.
+const LONG_PRESS_MS = 500;
+// 누른 채 이만큼 움직이면(스크롤) 길게 누르기를 취소한다.
+const LONG_PRESS_MOVE_PX = 10;
 
 function readLastScene(pid: string): number | null {
   try {
@@ -94,6 +115,8 @@ export default function MobileReviewView({
   const selectedSceneId = useStore((s) => s.selectedSceneId);
   const selectScene = useStore((s) => s.selectScene);
   const sceneCutDurations = useStore((s) => s.sceneCutDurations);
+  const updateScene = useStore((s) => s.updateScene);
+  const updateSceneTts = useStore((s) => s.updateSceneTts);
 
   const scenes = useMemo(
     () =>
@@ -108,6 +131,13 @@ export default function MobileReviewView({
 
   const outW = project?.output_width ?? 1920;
   const outH = project?.output_height ?? 1080;
+
+  // 브라우저 기본 body 여백(8px)이 검토 화면 둘레에 흰 테두리로 보이므로, 이 화면에 있는 동안만 없앤다.
+  useEffect(() => {
+    const prev = document.body.style.margin;
+    document.body.style.margin = "0";
+    return () => { document.body.style.margin = prev; };
+  }, []);
 
   // ── 씬 선택 복원 — 마지막으로 본 씬부터 ──────────────────────────────
   const restoredRef = useRef(false);
@@ -404,6 +434,227 @@ export default function MobileReviewView({
     requestAnimationFrame(() => sheetCurrentRef.current?.scrollIntoView({ block: "center" }));
   }, [sheetOpen]);
 
+  // ── 나레이션 수정(#432) ───────────────────────────────────────────────
+  //   길게 누르기 → 다이얼로그 → 저장 / TTS 다시 만들기 / 자동 시간 맞춤 / 한 번에 하기.
+  //   서버 반영·판정 규칙은 데스크톱 씬 카드와 같은 공용 함수(lib/sceneNarrationOps.ts)를 쓴다.
+  const [editSceneId, setEditSceneId] = useState<number | null>(null);
+  const [narrBusy, setNarrBusy] = useState(false);
+  const [narrStatus, setNarrStatus] = useState<string | null>(null);
+  const narrBusyRef = useRef(false);
+  // 진행 중인 씬 TTS 재생성. all=true 면 끝난 뒤 자동 시간 맞춤까지 이어서 한다("한 번에 하기").
+  const [ttsTask, setTtsTask] = useState<{ taskId: string; sceneId: number; all: boolean } | null>(null);
+  const [ttsProgress, setTtsProgress] = useState<string | null>(null);
+  const ttsTaskRef = useRef(ttsTask);
+  ttsTaskRef.current = ttsTask;
+  const ttsResultRef = useRef<{ completed: boolean; failed: boolean; error: string | null }>({
+    completed: false,
+    failed: false,
+    error: null,
+  });
+  // 비동기 작업이 끝났을 때 "지금 보고 있는 씬"인지 판정용(다른 씬으로 넘겼으면 미리보기 재요청 생략).
+  const sceneIdRef = useRef<number | null>(sceneId);
+  sceneIdRef.current = sceneId;
+
+  const findScene = (id: number): SceneCard | undefined =>
+    useStore.getState().project?.scenes.find((x) => x.scene_id === id);
+
+  /** 서버 미리보기 캐시·선요청을 버리고, 지금 보고 있는 씬이면 미리보기를 다시 요청한다. */
+  const refreshScenePreview = async (id: number) => {
+    await invalidateScenePreview(projectId, id);
+    if (sceneIdRef.current === id) setReloadTick((t) => t + 1);
+  };
+
+  /** 텍스트가 바뀌었으면 store 반영 + 서버 저장(데스크톱 대본 입력과 같은 경로). 실패면 false. */
+  const saveNarration = async (id: number, text: string): Promise<boolean> => {
+    const sc = findScene(id);
+    if (!sc) return false;
+    if (text === (sc.narration_text ?? "")) return true;
+    updateScene(id, { narration_text: text });
+    if (sc.tts) updateSceneTts(id, { ...sc.tts, synced: false });
+    const ok = await persistSceneNarration(projectId, id, text);
+    if (!ok) ui.error("나레이션을 서버에 저장하지 못했습니다. 연결을 확인하고 다시 시도해 주세요.");
+    return ok;
+  };
+
+  /** 씬 하나 영상 속도를 TTS 길이에 맞춘다(데스크톱 ⏱ 과 같은 판정). 바꿨으면 true. */
+  const autoFitScene = async (id: number): Promise<boolean> => {
+    const sc = findScene(id);
+    if (!sc) return false;
+    const footage = await fetchServerFootage(projectId);
+    const plan = planSceneAutoFit(sc, footage);
+    if (plan.kind === "skip") {
+      if (plan.level === "info") ui.info(plan.message);
+      else ui.error(plan.message);
+      return false;
+    }
+    await applySceneAutoFitPatch(projectId, id, plan.patch);
+    ui.success(`영상 속도를 ${plan.oldSpeed.toFixed(2)}→${plan.speed.toFixed(2)}배로 맞췄습니다`);
+    return true;
+  };
+
+  /** 다이얼로그 버튼 작업 하나를 잠금 상태로 실행(중복 실행 방지). */
+  const runNarrOp = async (status: string, fn: () => Promise<void>) => {
+    if (narrBusyRef.current || ttsTaskRef.current) return;
+    narrBusyRef.current = true;
+    setNarrBusy(true);
+    setNarrStatus(status);
+    try {
+      await fn();
+    } finally {
+      narrBusyRef.current = false;
+      setNarrBusy(false);
+      setNarrStatus(null);
+    }
+  };
+
+  /** 저장(바뀐 경우) 후 씬 TTS 재생성 시작. 진행·완료는 아래 useWs 가 이어받는다. */
+  const startTts = async (id: number, text: string, all: boolean) => {
+    if (!(await saveNarration(id, text))) return;
+    const sc = findScene(id);
+    if (!sceneHasNarrationText(sc)) {
+      ui.error("나레이션이 비어 있어 TTS를 만들 수 없습니다.");
+      return;
+    }
+    const taskId = await startSceneTtsRegen(projectId, sc);
+    if (!taskId) return; // 실패 안내는 공용 함수가 띄운다.
+    ttsResultRef.current = { completed: false, failed: false, error: null };
+    setTtsProgress(null);
+    setTtsTask({ taskId, sceneId: id, all });
+    setEditSceneId(null);
+    ui.info(
+      all
+        ? "TTS를 만드는 중입니다. 끝나면 시간을 맞추고 미리보기를 새로 만듭니다."
+        : "TTS를 만드는 중입니다. 끝나면 미리보기를 새로 만듭니다.",
+    );
+  };
+
+  /** TTS task 종료(완료·실패·연결 끊김 공통) — 최신 TTS 메타 반영 → (한 번에 하기면) 시간 맞춤 → 미리보기. */
+  const finishTts = async () => {
+    const task = ttsTaskRef.current;
+    if (!task) return;
+    const result = { ...ttsResultRef.current };
+    ttsTaskRef.current = null;
+    setTtsTask(null);
+    setTtsProgress(null);
+    narrBusyRef.current = true;
+    setNarrBusy(true);
+    try {
+      await refreshSceneTtsFromServer(projectId, task.sceneId);
+      if (result.failed) {
+        ui.error(`TTS 생성 실패${result.error ? `: ${result.error}` : ""}`);
+        return;
+      }
+      if (!result.completed) {
+        ui.info("TTS 진행 상황 연결이 끊겼습니다. 잠시 뒤 결과를 확인해 주세요.");
+        return;
+      }
+      ui.success("TTS를 다시 만들었습니다");
+      if (task.all && findScene(task.sceneId)?.footage?.type === "clip") {
+        await autoFitScene(task.sceneId);
+      }
+      await refreshScenePreview(task.sceneId);
+    } finally {
+      narrBusyRef.current = false;
+      setNarrBusy(false);
+    }
+  };
+
+  useWs(
+    ttsTask?.taskId ?? null,
+    (msg) => {
+      const m = msg as any;
+      if (msg.type === "progress") {
+        setTtsProgress(m.message || null);
+      } else if (msg.type === "complete") {
+        ttsResultRef.current.completed = true;
+        if ((m.summary?.failed ?? 0) > 0) ttsResultRef.current.failed = true;
+      } else if (msg.type === "error") {
+        ttsResultRef.current.failed = true;
+        ttsResultRef.current.error = m.message ?? null;
+      }
+    },
+    () => { void finishTts(); },
+  );
+
+  const handleDialogSave = (text: string) => {
+    const id = editSceneId;
+    if (id == null) return;
+    void runNarrOp("저장하는 중…", async () => {
+      if (!(await saveNarration(id, text))) return;
+      ui.success("나레이션을 저장했습니다");
+      setEditSceneId(null);
+      await refreshScenePreview(id);
+    });
+  };
+
+  const handleDialogRegenTts = (text: string) => {
+    const id = editSceneId;
+    if (id == null) return;
+    void runNarrOp("TTS 요청하는 중…", () => startTts(id, text, false));
+  };
+
+  const handleDialogAutoFit = (text: string) => {
+    const id = editSceneId;
+    if (id == null) return;
+    void runNarrOp("시간 맞추는 중…", async () => {
+      if (!(await saveNarration(id, text))) return;
+      if (await autoFitScene(id)) {
+        setEditSceneId(null);
+        await refreshScenePreview(id);
+      }
+    });
+  };
+
+  const handleDialogAll = (text: string) => {
+    const id = editSceneId;
+    if (id == null) return;
+    void runNarrOp("저장하고 TTS 요청하는 중…", () => startTts(id, text, true));
+  };
+
+  // 길게 누르기 판정 — 짧게 누르면 click 이 펼치기/접기를 그대로 처리한다.
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressFiredRef = useRef(false);
+  const pressStartRef = useRef<{ x: number; y: number } | null>(null);
+  const cancelLongPress = () => {
+    if (longPressTimerRef.current != null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    pressStartRef.current = null;
+  };
+  useEffect(() => () => {
+    if (longPressTimerRef.current != null) window.clearTimeout(longPressTimerRef.current);
+  }, []);
+  useEffect(() => { cancelLongPress(); }, [sceneId]);
+
+  const onNarrationPointerDown = (e: React.PointerEvent) => {
+    if (sceneId == null) return;
+    const id = sceneId;
+    longPressFiredRef.current = false;
+    cancelLongPress();
+    pressStartRef.current = { x: e.clientX, y: e.clientY };
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTimerRef.current = null;
+      pressStartRef.current = null;
+      longPressFiredRef.current = true;
+      try { navigator.vibrate?.(15); } catch { /* ignore */ }
+      setEditSceneId(id);
+    }, LONG_PRESS_MS);
+  };
+  const onNarrationPointerMove = (e: React.PointerEvent) => {
+    const st = pressStartRef.current;
+    if (!st) return;
+    if (Math.hypot(e.clientX - st.x, e.clientY - st.y) > LONG_PRESS_MOVE_PX) cancelLongPress();
+  };
+  const onNarrationClick = () => {
+    if (longPressFiredRef.current) {
+      // 길게 누르기로 다이얼로그를 연 직후의 click 은 펼치기/접기로 처리하지 않는다.
+      longPressFiredRef.current = false;
+      return;
+    }
+    setNarrationExpanded((v) => !v);
+  };
+
   // ── 렌더 ─────────────────────────────────────────────────────────────
   if (project?.project_id !== projectId) {
     return <div style={s.centerMsg}>프로젝트 불러오는 중…</div>;
@@ -596,14 +847,30 @@ export default function MobileReviewView({
         })}
       </div>
 
-      {/* 나레이션(읽기 전용, 2줄 접힘) */}
-      {narration && (
+      {/* 나레이션(2줄 접힘) — 짧게 누르면 펼치기/접기, 길게 누르면 수정 다이얼로그(#432) */}
+      {scene && (
         <div
-          style={{ ...s.narration, ...(narrationExpanded ? {} : s.narrationClamped) }}
-          onClick={() => setNarrationExpanded((v) => !v)}
+          style={{
+            ...s.narration,
+            ...(narration ? {} : s.narrationEmpty),
+            ...(narrationExpanded ? {} : s.narrationClamped),
+          }}
+          onClick={onNarrationClick}
+          onPointerDown={onNarrationPointerDown}
+          onPointerMove={onNarrationPointerMove}
+          onPointerUp={cancelLongPress}
+          onPointerCancel={cancelLongPress}
+          onPointerLeave={cancelLongPress}
+          onContextMenu={(e) => e.preventDefault()}
+          aria-label="나레이션 — 길게 누르면 수정"
         >
-          {narration}
+          {narration || "나레이션 없음 — 길게 눌러 입력"}
         </div>
+      )}
+      {scene && ttsTask?.sceneId === scene.scene_id ? (
+        <div style={s.narrationStatus}>TTS 만드는 중… {ttsProgress ?? ""}</div>
+      ) : (
+        scene && narration && <div style={s.narrationHint}>길게 눌러 나레이션 수정</div>
       )}
 
       {/* 편집 지시 — 열린 목록 + 하단 고정 입력창. 씬이 바뀌면 작성 중 내용도 초기화(key). */}
@@ -673,6 +940,30 @@ export default function MobileReviewView({
           <video src={renderViewUrl} style={s.renderVideo} controls playsInline autoPlay />
         </div>
       )}
+
+      {/* 나레이션 수정 다이얼로그(#432) — 씬별로 다시 마운트해 입력 내용을 씬 단위로 초기화 */}
+      {editSceneId != null && (() => {
+        const editIdx = scenes.findIndex((x) => x.scene_id === editSceneId);
+        const editScene = editIdx >= 0 ? scenes[editIdx] : null;
+        if (!editScene) return null;
+        const segCount = (editScene.narration_segments ?? []).filter((seg) => seg.text?.trim()).length;
+        return (
+          <MobileNarrationEditDialog
+            key={editScene.scene_id}
+            sceneLabel={`씬 ${editIdx + 1} / ${scenes.length}`}
+            initialText={editScene.narration_text ?? ""}
+            multiSegment={segCount > 1}
+            canAutoFit={editScene.footage?.type === "clip"}
+            busy={narrBusy || ttsTask != null}
+            statusText={narrStatus ?? (ttsTask ? `TTS 만드는 중… ${ttsProgress ?? ""}` : null)}
+            onClose={() => setEditSceneId(null)}
+            onSave={handleDialogSave}
+            onRegenTts={handleDialogRegenTts}
+            onAutoFit={handleDialogAutoFit}
+            onAll={handleDialogAll}
+          />
+        );
+      })()}
     </div>
   );
 }
@@ -865,7 +1156,14 @@ const s: Record<string, React.CSSProperties> = {
     whiteSpace: "pre-wrap",
     wordBreak: "break-word",
     cursor: "pointer",
+    // 길게 누르기(#432) 중 텍스트 선택·iOS 콜아웃 메뉴가 뜨지 않게.
+    userSelect: "none",
+    WebkitUserSelect: "none",
+    WebkitTouchCallout: "none",
   },
+  narrationEmpty: { color: "#64748b", fontStyle: "italic" },
+  narrationHint: { margin: "2px 12px 0", color: "#64748b", fontSize: 11 },
+  narrationStatus: { margin: "2px 12px 0", color: "#38bdf8", fontSize: 12 },
   narrationClamped: {
     display: "-webkit-box",
     WebkitLineClamp: 2,

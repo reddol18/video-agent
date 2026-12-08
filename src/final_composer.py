@@ -163,8 +163,12 @@ def _build_sfx_track_for_overlay(
 
 
 def run(bgm_path: str | None = None, force: bool = False,
-        sfx_entries: list[dict] | None = None, watermark: bool = False) -> str:
+        sfx_entries: list[dict] | None = None, watermark: bool = False,
+        progress_frac_cb=None) -> str:
     """최종 합성 실행. 출력 파일 경로 반환.
+
+    progress_frac_cb: (#430) ``progress_frac_cb(frac, message)`` — frac 0~1 단조 증가.
+        워터마크 켜면 대부분(0.04~0.96)을 워터마크 프레임 진행으로 채운다. 콜백 예외는 무시.
 
     watermark: True 면 마지막 영상 인코딩 직전 프레임에 비가시 워터마크(Video Seal)를 넣는다
         (src/watermark.py). 기본 False — 기존 동작(영상 copy) 그대로.
@@ -179,6 +183,17 @@ def run(bgm_path: str | None = None, force: bool = False,
     if not force and Path(FINAL_OUTPUT).exists():
         console.print("[dim]  Phase 6: final_output 캐시 사용[/dim]")
         return FINAL_OUTPUT
+
+    def _pf(frac: float, msg: str) -> None:
+        if progress_frac_cb is None:
+            return
+        try:
+            progress_frac_cb(frac, msg)
+        except Exception:
+            pass
+
+    # 단계 구간: (나레이션 믹스 끝, 현장음 믹스 끝, 워터마크 끝). 워터마크가 실측상 대부분을 차지.
+    _P_NARR, _P_SRC, _P_WM = (0.02, 0.04, 0.96) if watermark else (0.35, 0.6, 0.6)
 
     entries_data = load_json("output/narration/narration_timeline.json")
     if not entries_data:
@@ -270,6 +285,8 @@ def run(bgm_path: str | None = None, force: bool = False,
         if r.returncode != 0:
             raise RuntimeError(f"무음 WAV 생성 실패: {r.stderr}")
 
+    _pf(_P_NARR, "최종 합성: 현장음 믹스 중...")
+
     # ── Step B: 현장음 믹스 (있는 경우) ──────────────────────────────────────
     src_audio_count = 0
     if src_audio_map and timeline_data:
@@ -308,6 +325,8 @@ def run(bgm_path: str | None = None, force: bool = False,
             )
             if r.returncode != 0:
                 raise RuntimeError(f"현장음 믹스 실패: {r.stderr}")
+
+    _pf(_P_SRC, "최종 합성: 영상·오디오 합치는 중..." if not watermark else "최종 합성: 워터마크 준비 중...")
 
     # ── Step C: 최종 합성 ─────────────────────────────────────────────────────
     final_inputs = ["-i", muted, "-i", narr_mixed_wav]
@@ -430,11 +449,27 @@ def run(bgm_path: str | None = None, force: bool = False,
             )
         wm_path = "output/muted_output_wm.mp4"
         console.print(f"  🔏 비가시 워터마크 삽입 중 ({_wm.model_name()})...")
+        # #413 — 비밀키가 없으면 기존 방식으로 넣되 진행 메시지·백엔드 로그에 경고를 남긴다.
+        _wm_kind, _wm_warn = _wm.signing_status()
+        _wm_suffix = f" — ⚠ {_wm_warn}" if _wm_warn else ""
+        if _wm_warn:
+            import logging
+            logging.getLogger("video_agent.watermark").warning("워터마크: %s", _wm_warn)
+            console.print(f"  [yellow]⚠ 워터마크: {_wm_warn}[/yellow]")
+            _pf(_P_SRC, f"비가시 워터마크 준비 중{_wm_suffix}")
+
+        def _wm_progress(done: int, total: int) -> None:
+            frac = (done / total) if total > 0 else 0.0
+            _pf(_P_SRC + (_P_WM - _P_SRC) * min(1.0, frac),
+                f"비가시 워터마크 삽입 중 ({done}/{total} 프레임){_wm_suffix}")
+
         wm_record = _wm.embed_video(muted, wm_path, vf=_wm_vf,
-                                    out_size=(output_width, output_height) if _wm_vf else None)
+                                    out_size=(output_width, output_height) if _wm_vf else None,
+                                    progress_cb=_wm_progress)
         console.print(f"  🔏 워터마크 삽입 완료 ({wm_record['elapsed_sec']}s)")
         final_inputs[1] = wm_path
         needs_scale = False
+        _pf(_P_WM, "최종 합성: 영상·오디오 합치는 중...")
 
     if needs_scale:
         # 해상도 불일치 → scale/pad + libx264 재인코딩
@@ -480,6 +515,7 @@ def run(bgm_path: str | None = None, force: bool = False,
     if src_audio_map:
         console.print(f"  [dim]현장음 믹싱 완료 — {len(src_audio_map)}개 씬 (볼륨 0.3)[/dim]")
 
+    _pf(1.0, "최종 합성 완료")
     return FINAL_OUTPUT
 
 

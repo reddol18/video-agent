@@ -466,6 +466,8 @@ def duplicate_project(source_id: str) -> Project | None:
     dup.created_at = now
     dup.updated_at = now
     # footage_dir은 원본 경로를 그대로 공유 (파일 미복사)
+    # #431 업로드 준비(썸네일·프레임) 파일은 원본 프로젝트 폴더에 있어 복제본에선 깨지므로 비운다.
+    dup.publish = None
     _projects[new_id] = dup
     _dump(dup)
     return dup

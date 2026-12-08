@@ -420,8 +420,18 @@ def cut_clip(
     fit: str = "contain",
     rotation: int = 0,
     bg_color: str = "black",
+    extra_vf: str | None = None,
+    extra_af: str | None = None,
+    extra_out_duration: float | None = None,
+    pix_fmt: str | None = None,
 ) -> None:
     """src 영상에서 start~end 구간을 잘라 dst에 저장.
+
+    - extra_vf (#411 1a): 화면 맞춤·target_duration 필터 뒤에 이어 붙일 vf(예: 배속 setpts).
+      지정하면 끝에 fps=30 을 다시 붙여 출력 프레임레이트를 30 으로 고정한다.
+      extra_out_duration 은 extra_vf 적용 후 출력 길이(초) — 강제 키프레임 위치 계산용.
+    - extra_af: mute=False 일 때 오디오에 적용할 af(예: atempo). mute=True 면 무시.
+    - pix_fmt: 지정 시 출력 픽셀 포맷 고정(예: "yuv420p").
 
     - 해상도: out_w×out_h
     - 프레임레이트: 30fps
@@ -551,6 +561,11 @@ def cut_clip(
         else:
             vf = base_vf
 
+    # #411 1a — 배속 단계를 같은 인코딩에 합친다. 배속(setpts) 뒤 fps=30 으로 프레임 수를
+    # 출력 길이 × 30 으로 맞춘다(×4 배속이 4배 프레임을 다음 단계로 넘기던 문제).
+    if extra_vf:
+        vf = f"{vf},{extra_vf},fps=30"
+
     cmd = [
         ffmpeg_bin(), "-y",
         "-ss", str(start),
@@ -571,12 +586,18 @@ def cut_clip(
     # 클립을 잘라 가운데는 스트림 복사, 경계만 xfade 재인코딩한다. 실제 자를 위치는
     # 연결 단계가 ffprobe 로 키프레임을 다시 읽어 정하므로 이 값은 속도 힌트일 뿐이다.
     out_dur = clip_duration * pts_ratio
+    if extra_vf and extra_out_duration is not None and extra_out_duration > 0:
+        out_dur = float(extra_out_duration)
     if out_dur > 2 * DISSOLVE_KEYFRAME_LEAD_SEC + 0.2:
         cmd += ["-force_key_frames",
                 f"{DISSOLVE_KEYFRAME_LEAD_SEC:.3f},{out_dur - DISSOLVE_KEYFRAME_LEAD_SEC:.3f}"]
+    if pix_fmt:
+        cmd += ["-pix_fmt", pix_fmt]
     if mute:
         cmd += ["-an"]
     else:
+        if extra_af:
+            cmd += ["-af", extra_af]
         cmd += ["-c:a", "aac", "-b:a", "128k"]
     cmd.append(dst)
     result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")

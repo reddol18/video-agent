@@ -10,7 +10,9 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Background
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from ..models import FootageAsset, SplitPoint
+from typing import Optional
+
+from ..models import FootageAsset, FootageImportOptions, SplitPoint
 from .. import state as store
 from ..footage_paths import (
     SUFFIX_PAREN,
@@ -21,6 +23,8 @@ from ..footage_paths import (
 )
 # #308 — client_meta sanity parser 공용 사용 (project router에 정의).
 from .project import _parse_client_video_meta, _parse_client_audio_meta, _ensure_proxy
+# #414 — footage_dir → studio_assets 공용 등록 (POST /api/projects 와 공유)
+from .project import register_footage_dir_assets
 
 import sys as _sys_ffpath
 _ROOT_FFPATH = Path(__file__).parent.parent.parent.parent
@@ -718,48 +722,34 @@ async def _capture_html_pages(html_path: str, output_dir: Path) -> list[Path]:
 # ── Import existing footage_dir files ─────────────────────────────────────
 
 @router.post("/{project_id}/studio/import-existing")
-def import_existing_footage(project_id: str):
-    """footage_dir의 기존 파일들을 'imported' source로 studio_assets에 일괄 등록."""
-    p = store.get_project(project_id)
-    if not p:
-        raise HTTPException(404, "프로젝트를 찾을 수 없습니다")
+def import_existing_footage(project_id: str, req: Optional[FootageImportOptions] = None):
+    """footage_dir의 기존 파일들을 'imported' source로 studio_assets에 일괄 등록.
 
-    footage_dir = Path(p.footage_dir)
-    if not footage_dir.exists():
+    #414 — 본문(import_types / exclude_ext / filenames)은 선택. 본문이 없으면
+    기존처럼 지원 형식 전부를 등록한다(화면 "기존 폴더 가져오기" 동작 불변).
+    등록 로직은 project.register_footage_dir_assets 를 POST /api/projects 와 공용으로 쓴다.
+    """
+    opts = req or FootageImportOptions()
+    try:
+        new_assets, result = register_footage_dir_assets(
+            project_id,
+            import_types=opts.import_types,
+            exclude_ext=opts.exclude_ext,
+            filenames=opts.filenames,
+        )
+    except LookupError:
+        raise HTTPException(404, "프로젝트를 찾을 수 없습니다")
+    except FileNotFoundError:
         raise HTTPException(400, "footage_dir이 존재하지 않습니다")
 
-    existing_filenames = {a.filename for a in p.studio_assets}
-    now = datetime.now(timezone.utc).isoformat()
-    new_assets: list[FootageAsset] = []
-
-    for f in sorted(footage_dir.iterdir()):
-        if not f.is_file():
-            continue
-        ext = f.suffix.lower()
-        if ext in VIDEO_EXTS:
-            asset_type = "video"
-        elif ext in IMAGE_EXTS:
-            asset_type = "image"
-        elif ext in AUDIO_EXTS:
-            # #289/#290 — audio 타입 자산 (BGM/SFX 공용)
-            asset_type = "audio"
-        else:
-            continue
-        if f.name in existing_filenames:
-            continue
-        new_assets.append(FootageAsset(
-            asset_id=str(uuid.uuid4()),
-            filename=f.name,
-            label="",
-            asset_type=asset_type,
-            source="imported",
-            created_at=now,
-        ))
-
-    updated = p.studio_assets + new_assets
-    store.update_project(project_id, studio_assets=updated)
-
-    return {"imported": len(new_assets), "assets": [a.model_dump() for a in new_assets]}
+    # 기존 응답 키(imported, assets) 유지 + #414 추가 키(counts, skipped_files, skipped_dirs)
+    return {
+        "imported": len(new_assets),
+        "assets": [a.model_dump() for a in new_assets],
+        "counts": result.counts,
+        "skipped_files": [s.model_dump() for s in result.skipped_files],
+        "skipped_dirs": result.skipped_dirs,
+    }
 
 
 # ── Asset thumbnail ────────────────────────────────────────────────────────

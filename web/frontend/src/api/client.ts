@@ -196,6 +196,12 @@ export interface YoutubeImportBody {
 }
 
 /** 백그라운드 다운로드 시작 → task_id. 진행률은 wsUrl(task_id) 로 구독. */
+/** 이미지 주소 한 개를 받아 footage 이미지 자산으로 등록. 여러 장은 호출부가 순서대로 부른다. */
+export const importImageUrl = (projectId: string, url: string, label = "") =>
+  api
+    .post<{ asset: FootageAsset }>(`/api/projects/${projectId}/studio/image-url/import`, { url, label })
+    .then((r) => r.data.asset);
+
 export const importYoutube = (projectId: string, body: YoutubeImportBody) =>
   api
     .post<{ task_id: string }>(`/api/projects/${projectId}/studio/youtube/import`, body)
@@ -649,6 +655,31 @@ export const startRender = (id: string, opts?: { skipSubtitle?: boolean; waterma
       watermark: !!opts?.watermark,
     })
     .then((r) => r.data.task_id);
+
+// #412 — 진행 중 렌더 조회(다른 화면에 갔다 와도 이어 보기) · 중단 · 일시정지/재개.
+export interface ActiveRenderInfo {
+  active: boolean;
+  task_id: string | null;
+  status: string; // idle | running | paused | cancelling
+  paused?: boolean;
+  pause_requested?: boolean;
+  stage?: string;
+  started_at?: number;
+  watermark?: boolean;
+  last_message?: { type: string; message?: string; current?: number; total?: number; render_state?: string } | null;
+}
+
+export const getActiveRender = (id: string) =>
+  api.get<ActiveRenderInfo>(`/api/projects/${id}/render/active`).then((r) => r.data);
+
+export const cancelRender = (id: string) =>
+  api.post<ActiveRenderInfo>(`/api/projects/${id}/render/cancel`, {}).then((r) => r.data);
+
+export const pauseRender = (id: string) =>
+  api.post<ActiveRenderInfo>(`/api/projects/${id}/render/pause`, {}).then((r) => r.data);
+
+export const resumeRender = (id: string) =>
+  api.post<ActiveRenderInfo>(`/api/projects/${id}/render/resume`, {}).then((r) => r.data);
 
 export const renderOutputUrl = (projectId: string, version?: number | string) =>
   // #bgm-preview-cache — 서버가 cache-control 을 주지 않아 브라우저가 영상을 캐시한다.

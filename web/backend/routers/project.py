@@ -4,6 +4,8 @@ import os
 import subprocess
 import sys
 import threading
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,7 @@ from src.utils.ffmpeg_utils import ffmpeg_bin, ffprobe_bin
 from ..models import (
     CreateProjectRequest, ParseScenarioRequest, IndexFootageRequest,
     Project, SceneCard, FootageItem, FootageChunk, TextOverlay as TextOverlayModel,
+    CreateProjectResponse, FootageAsset, FootageImportResult, FootageImportSkip,
 )
 from .. import state as store
 from .. import keyed_locks as _keyed_locks
@@ -37,9 +40,133 @@ router = APIRouter(prefix="/api/projects", tags=["project"])
 
 # ── CRUD ───────────────────────────────────────────────────────────────────
 
-@router.post("", response_model=Project)
+@router.post("", response_model=CreateProjectResponse)
 def create_project(req: CreateProjectRequest):
-    return store.create_project(req.name, req.footage_dir, req.scenario_text, req.auto_footage_dir)
+    p = store.create_project(req.name, req.footage_dir, req.scenario_text, req.auto_footage_dir)
+    # #414 — footage_dir 을 직접 준 경우 생성 직후 studio_assets 등록까지 끝낸다.
+    # auto_footage_dir(빈 새 폴더)이면 등록할 것이 없으므로 footage_import=None.
+    footage_import: FootageImportResult | None = None
+    if req.footage_dir and not req.auto_footage_dir:
+        try:
+            _, footage_import = register_footage_dir_assets(
+                p.project_id,
+                import_types=req.import_types,
+                exclude_ext=req.exclude_ext,
+                filenames=req.filenames,
+            )
+        except FileNotFoundError:
+            footage_import = FootageImportResult(error="footage_dir이 존재하지 않습니다")
+        p = store.get_project(p.project_id) or p
+    return CreateProjectResponse(**p.model_dump(), footage_import=footage_import)
+
+
+# ── #414 — footage_dir → studio_assets 공용 등록 ────────────────────────────
+# POST /api/projects(생성 시)와 POST /{pid}/studio/import-existing 이 함께 쓴다.
+# 폴더 바로 아래 파일만 본다(하위 폴더는 읽지 않고 skipped_dirs 로 알려줌).
+
+FOOTAGE_VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
+FOOTAGE_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+# #289/#290 — 오디오 자산(BGM/SFX 공용)
+FOOTAGE_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac"}
+
+
+def _footage_type_of(ext: str) -> str | None:
+    if ext in FOOTAGE_VIDEO_EXTS:
+        return "video"
+    if ext in FOOTAGE_IMAGE_EXTS:
+        return "image"
+    if ext in FOOTAGE_AUDIO_EXTS:
+        return "audio"
+    return None
+
+
+def register_footage_dir_assets(
+    project_id: str,
+    import_types: list[str] | None = None,
+    exclude_ext: list[str] | None = None,
+    filenames: list[str] | None = None,
+) -> tuple[list[FootageAsset], FootageImportResult]:
+    """footage_dir 의 파일을 'imported' source 로 studio_assets 에 등록한다.
+
+    옵션이 모두 None 이면 지원 형식 전부를 등록한다(기존 import-existing 동작).
+    - import_types: 등록할 종류. None/빈 목록이면 전 종류.
+    - exclude_ext : 뺄 확장자(점·대소문자 무관). None/빈 목록이면 제외 없음.
+    - filenames   : 등록할 파일명. None 이면 전부, 빈 목록이면 아무것도 등록 안 함.
+    이미 등록된 파일명은 건너뛴다. 프로젝트가 없으면 LookupError,
+    footage_dir 이 없으면 FileNotFoundError.
+    """
+    p = store.get_project(project_id)
+    if not p:
+        raise LookupError(project_id)
+    footage_dir = Path(p.footage_dir) if p.footage_dir else None
+    if not footage_dir or not footage_dir.is_dir():
+        raise FileNotFoundError(str(footage_dir))
+
+    types_filter = set(import_types) if import_types else None
+    exclude = {
+        (e if e.startswith(".") else f".{e}").lower()
+        for e in (exclude_ext or []) if e and e.strip()
+    }
+    wanted: set[str] | None = None
+    if filenames is not None:
+        # 경로가 섞인 이름(sub/x.mp4)은 폴더 바로 아래 파일과 맞지 않아 not_found 로 보고된다.
+        wanted = {n.strip() for n in filenames if n and n.strip()}
+
+    existing_filenames = {a.filename for a in p.studio_assets}
+    now = datetime.now(timezone.utc).isoformat()
+    new_assets: list[FootageAsset] = []
+    result = FootageImportResult()
+    seen_files: set[str] = set()
+
+    for f in sorted(footage_dir.iterdir()):
+        if f.is_dir():
+            result.skipped_dirs.append(f.name)
+            continue
+        if not f.is_file():
+            continue
+        seen_files.add(f.name)
+        ext = f.suffix.lower()
+        if wanted is not None and f.name not in wanted:
+            result.skipped_files.append(FootageImportSkip(
+                filename=f.name, reason="not_selected", detail="filenames 목록에 없음"))
+            continue
+        asset_type = _footage_type_of(ext)
+        if asset_type is None:
+            result.skipped_files.append(FootageImportSkip(
+                filename=f.name, reason="unsupported_ext", detail=f"지원하지 않는 형식({ext or '확장자 없음'})"))
+            continue
+        if ext in exclude:
+            result.skipped_files.append(FootageImportSkip(
+                filename=f.name, reason="excluded_ext", detail=f"exclude_ext 로 제외({ext})"))
+            continue
+        if types_filter is not None and asset_type not in types_filter:
+            result.skipped_files.append(FootageImportSkip(
+                filename=f.name, reason="excluded_type", detail=f"import_types 에 없는 종류({asset_type})"))
+            continue
+        if f.name in existing_filenames:
+            result.skipped_files.append(FootageImportSkip(
+                filename=f.name, reason="already_registered", detail="이미 등록됨"))
+            continue
+        new_assets.append(FootageAsset(
+            asset_id=str(uuid.uuid4()),
+            filename=f.name,
+            label="",
+            asset_type=asset_type,
+            source="imported",
+            created_at=now,
+        ))
+        existing_filenames.add(f.name)
+        result.counts[asset_type] = result.counts.get(asset_type, 0) + 1
+
+    if wanted is not None:
+        for name in sorted(wanted - seen_files):
+            result.skipped_files.append(FootageImportSkip(
+                filename=name, reason="not_found", detail="폴더 바로 아래에 없는 파일"))
+
+    if new_assets:
+        store.update_project(project_id, studio_assets=p.studio_assets + new_assets)
+    result.imported = len(new_assets)
+    return new_assets, result
 
 
 @router.post("/{project_id}/duplicate", response_model=Project)
@@ -1548,11 +1675,13 @@ def get_footage(project_id: str):
                 quality_score=chunk.get("quality_score", 0.0),
             ))
 
-    video_exts = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
-    image_exts = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+    video_exts = FOOTAGE_VIDEO_EXTS
+    image_exts = FOOTAGE_IMAGE_EXTS
     # ── #289/#290 — 오디오 파일도 footage 폴더에서 자동 인식한다 ────────────
     # BGM/SFX 자산으로 활용. file_type="audio"로 응답.
-    audio_exts = {".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac"}
+    audio_exts = FOOTAGE_AUDIO_EXTS
+    # #414 — studio_assets 등록 여부
+    registered_names = {a.filename for a in p.studio_assets}
 
     items: list[FootageItem] = []
     for f in sorted(footage_dir.iterdir()):
@@ -1576,6 +1705,7 @@ def get_footage(project_id: str):
             duration_sec=dur,
             file_type=file_type,
             chunks=chunks_by_file.get(f.name, []),
+            registered=f.name in registered_names,
         ))
     return items
 

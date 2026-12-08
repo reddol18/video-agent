@@ -3,7 +3,7 @@ import { useDroppable, useDraggable, DndContext } from "@dnd-kit/core";
 import type { DragEndEvent } from "@dnd-kit/core";
 import { useStore } from "../store";
 import { ui } from "../store/ui";
-import { updateProject, updateScene as dbUpdateScene, deleteScene as dbDeleteScene, deleteAllScenes as dbDeleteAllScenes, addScene as dbAddScene, insertSceneAt as dbInsertSceneAt, insertImageSceneAt as dbInsertImageSceneAt, duplicateScene as dbDuplicateScene, splitSceneAt as dbSplitSceneAt, setScenes as dbSetScenes, computeAutoFootageSpeed, getSceneTtsDuration, getSceneRawFootageDuration, AUTO_SPEED_MARGIN_SEC, FOOTAGE_SPEED_MIN, FOOTAGE_SPEED_MAX, rescaleSceneOverlayTimingsForSpeed } from "../lib/project";
+import { updateProject, updateScene as dbUpdateScene, deleteScene as dbDeleteScene, deleteAllScenes as dbDeleteAllScenes, addScene as dbAddScene, insertSceneAt as dbInsertSceneAt, insertImageSceneAt as dbInsertImageSceneAt, duplicateScene as dbDuplicateScene, splitSceneAt as dbSplitSceneAt, setScenes as dbSetScenes, computeAutoFootageSpeed, getSceneTtsDuration, getSceneRawFootageDuration, FOOTAGE_SPEED_MIN, FOOTAGE_SPEED_MAX, rescaleSceneOverlayTimingsForSpeed } from "../lib/project";
 import { getSceneSpeedSpec, speedOutputDuration, DEFAULT_RAMP_HOLD, DEFAULT_RAMP_ACCEL, type FootageSpeedMode } from "../lib/speedRamp";
 import { makeFootageFromFilename } from "../lib/footage";
 // 이어보기 적응형 프리페치 — 깊이 산출(순수 함수) + blob 저장소(모듈 스코프).
@@ -11,7 +11,6 @@ import { computePrefetchDepth, updateLoadEstimate } from "../lib/prefetchDepth";
 import {
   take as takePrefetched,
   start as startPrefetch,
-  invalidate as invalidatePrefetch,
   clearAll as clearAllPrefetch,
   retainOnly as retainPrefetch,
   has as hasPrefetch,
@@ -35,45 +34,18 @@ function _markUploadedFootage(projectId: string, filename: string): void {
   s.add(filename);
 }
 
-/** 씬의 서버 preview-cache 를 삭제하면서 이어보기 프리페치분도 함께 무효화한다.
- *
- *  ⚠ 씬 편집 경로는 반드시 이 함수를 쓸 것. `api.delete` 를 직접 호출하면 서버 캐시만 지워지고
- *  브라우저에 미리 받아 둔 낡은 mp4 blob 이 남아, 이어보기 중 수정 전 영상이 재생되는
- *  회귀가 생긴다(적응형 프리페치 도입 시 신설한 불변식). */
-function _invalidateScenePreview(projectId: string, sceneId: number): Promise<unknown> {
-  invalidatePrefetch(projectId, sceneId);
-  return api.delete(`/api/projects/${projectId}/scenes/${sceneId}/preview-cache`).catch(() => {});
-}
-
-/** 씬 한 개를 **IndexedDB 에만** 반영한다(네트워크 호출 없음).
- *
- *  ⚠ `lib/project.ts` 의 `updateScene`(= 이 파일의 `dbUpdateScene`)을 쓰면 안 되는 자리에 쓴다.
- *  그 함수는 이름과 달리 로컬 전용이 아니다:
- *      getProject(서버 GET, 프로젝트 전체)
- *        → updateProject(또 getProject → pushProjectState = PUT /register)
- *  #413 에서 `getProject` 가 "서버 우선" 으로 바뀌며 로컬 함수가 아니게 됐는데, 호출부들은
- *  여전히 "로컬 저장" 으로 알고 쓰고 있었다. 그 결과 대본을 고칠 때마다 프로젝트 전체(80KB)를
- *  두 번 읽고 씬 전체를 되쓰는 요청이 나가, 타이핑이 멈추고 register 가 폭주했다.
- *
- *  서버 반영은 각 호출부가 이미 `patchScene`(해당 씬만 PATCH)으로 하고 있으므로,
- *  여기서는 오프라인 폴백용 로컬 캐시만 갱신하면 된다. */
-async function _localUpdateScene(
-  projectId: string,
-  sceneId: number,
-  patch: Record<string, unknown>,
-): Promise<void> {
-  try {
-    const { dbGetProject, dbSaveProject } = await import("../lib/db");
-    const p = await dbGetProject(projectId);
-    if (!p) return;  // 로컬 캐시가 아직 없으면 스킵(서버가 진실이므로 무해).
-    const scenes = p.scenes.map((s) =>
-      s.scene_id === sceneId ? { ...s, ...patch } : s
-    );
-    await dbSaveProject({ ...p, scenes });
-  } catch {
-    /* 로컬 캐시 갱신 실패는 무시 — 서버에는 patchScene 으로 이미 반영된다. */
-  }
-}
+// #432 — 씬 preview-cache 무효화(_invalidateScenePreview)·IndexedDB 단일 씬 반영(_localUpdateScene)과
+//   나레이션 저장 / 씬 TTS 재생성 / 씬 영상속도 자동 맞춤은 모바일 검토 모드와 같이 쓰도록
+//   lib/sceneNarrationOps.ts 로 옮겼다. 동작·주의사항(⚠ api.delete 직접 호출 금지,
+//   dbUpdateScene 대신 로컬 전용 반영)은 그 파일의 주석을 따른다.
+import {
+  invalidateScenePreview as _invalidateScenePreview,
+  localUpdateScene as _localUpdateScene,
+  persistSceneNarration,
+  startSceneTtsRegen,
+  planSceneAutoFit,
+  applySceneAutoFitPatch,
+} from "../lib/sceneNarrationOps";
 
 /** 서버의 바깥 변경(에이전트/스크립트 편집)을 열린 에디터 store 로 가져온다.
  *  로컬에서 편집 중인 항목은 덮지 않는다 — 규칙은 lib/serverSync.ts 참고.
@@ -98,7 +70,7 @@ async function syncProjectFromServer(projectId: string): Promise<boolean> {
 }
 import { mergeServerProject, rememberSync, getSnap as getSyncSnap } from "../lib/serverSync";
 import { getProject as getProjectFromServer } from "../api/client";
-import { api, uploadSceneFootage, getScenePreview, registerProject, startRender, renderOutputUrl, patchScene, createTemplate, assignClipToScene, generateTts, type ClipLibraryEntry } from "../api/client";
+import { api, uploadSceneFootage, getScenePreview, registerProject, startRender, renderOutputUrl, patchScene, createTemplate, assignClipToScene, generateTts, getActiveRender, cancelRender, pauseRender, resumeRender, type ClipLibraryEntry, type ActiveRenderInfo } from "../api/client";
 // 미리보기 단일화: 백엔드 ffmpeg 미리보기만 사용 — 클라 렌더(simple/overlay) 모드는 제거.
 //   - 회귀 위험을 줄이기 위해 lib/isSimpleRenderSpec, lib/isOverlayRenderSpec,
 //     lib/clientSceneRenderer, components/OverlayCanvas 파일 자체는 보존하고 import만 해제한다.
@@ -123,6 +95,7 @@ import TagDictionaryModal from "../components/TagDictionaryModal";
 import EffectAddPanel from "../components/EffectAddPanel";
 import CostBadge from "../components/CostBadge";
 import NlEditorPanel from "../components/NlEditorPanel";
+import NarrationScriptPanel from "../components/NarrationScriptPanel";
 import { GEMINI_ENABLED } from "../lib/features";
 import TimelineBar from "../components/TimelineBar";
 import FootageSourceDialog from "../components/FootageSourceDialog";
@@ -975,7 +948,14 @@ function AssetThumbnail({ projectId, asset }: { projectId: string; asset: Footag
 
 // ── Editor ────────────────────────────────────────────────────────────────
 
-type EditorProps = { projectId: string; onBack?: () => void; onOpenStudio?: (assetId?: string) => void; onOpenBgm?: () => void };
+type EditorProps = {
+  projectId: string;
+  onBack?: () => void;
+  onOpenStudio?: (assetId?: string) => void;
+  onOpenBgm?: () => void;
+  /** #431 — 유튜브 업로드 준비(제목·설명·태그 + 썸네일) 화면으로 이동. */
+  onOpenPublish?: () => void;
+};
 
 // 모바일에서 "데스크톱 화면으로 보기"를 고르면 폭 분기를 무시한다(기기 단위로 기억).
 const FORCE_DESKTOP_KEY = "editor_force_desktop";
@@ -1033,7 +1013,7 @@ export default function Editor(props: EditorProps) {
   );
 }
 
-function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorProps) {
+function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm, onOpenPublish }: EditorProps) {
   const {
     project, setProject, updateScene,
     selectedSceneId, selectScene,
@@ -1081,6 +1061,8 @@ function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorPro
   const [ttsStartVoice, setTtsStartVoice] = useState<string | null>(null);
   // Typecast 목소리 찾기 모달 노출 여부(프로젝트 tts_voice 대상).
   const [typecastModalOpen, setTypecastModalOpen] = useState(false);
+  // #425 — TTS 대본 한 줄씩 보기/수정 패널 노출 여부.
+  const [scriptPanelOpen, setScriptPanelOpen] = useState(false);
   // 현재 프로젝트 tts_voice 가 tc_ 값일 때 콤보박스 옆에 보여줄 이름 라벨.
   const { voices: typecastRaw } = useTypecastRawVoices();
   const currentTypecastName = (() => {
@@ -1268,6 +1250,10 @@ function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorPro
   // 이번 렌더가 자막(SBV)을 생성했는지. "영상만 렌더링"(skipSubtitle)이면 false 라
   // 결과 카드의 자막 다운로드 링크를 숨긴다(없는 파일 → 404 방지).
   const [fullRenderHasSubtitle, setFullRenderHasSubtitle] = useState<boolean>(true);
+  // #412 — 렌더 제어 상태(일시정지/중단). 서버 진행 메시지의 render_state 로 갱신된다.
+  const [renderCtl, setRenderCtl] = useState<"running" | "pause_requested" | "paused" | "cancelling">("running");
+  // #412 — 중단 완료 등 한 줄 안내(진행 바 영역이 사라진 뒤 표시).
+  const [renderNotice, setRenderNotice] = useState<string>("");
   // TTS 전체 재생성(모든 씬 × 모든 세그먼트) — 서버 일괄 엔드포인트 task_id.
   const [regenTtsTaskId, setRegenTtsTaskId] = useState<string | null>(null);
   const [highlightedAssetId, setHighlightedAssetId] = useState<string | null>(null);
@@ -1345,6 +1331,70 @@ function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorPro
     };
   }, [pushHistorySnapshot]);
 
+  // #412 — 서버의 활성 렌더 정보를 화면 상태로 복원(진입·새로고침·WS 재연결).
+  const attachActiveRender = useCallback((info: ActiveRenderInfo) => {
+    if (!info.active || !info.task_id) return false;
+    setFullRenderStatus("rendering");
+    setFullRenderOutputUrl(null);
+    setRenderNotice("");
+    const lm = info.last_message;
+    setFullRenderMessage(lm?.message || info.stage || "렌더링 진행 중...");
+    if (lm && typeof lm.current === "number" && typeof lm.total === "number" && lm.total > 0) {
+      setFullRenderPct(Math.max(0, Math.min(100, Math.round((lm.current / lm.total) * 100))));
+    }
+    setRenderCtl(
+      info.status === "paused" ? "paused"
+        : info.status === "cancelling" ? "cancelling"
+        : info.pause_requested ? "pause_requested"
+        : "running",
+    );
+    setFullRenderTaskId(info.task_id);
+    return true;
+  }, []);
+
+  // #412 — 편집기 진입·새로고침 시 이 프로젝트에 진행 중인 렌더가 있으면 진행 바를 이어서 보여준다.
+  useEffect(() => {
+    if (!projectId) return;
+    let cancelled = false;
+    getActiveRender(projectId)
+      .then((info) => { if (!cancelled) attachActiveRender(info); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [projectId, attachActiveRender]);
+
+  async function handlePauseResumeRender() {
+    try {
+      if (renderCtl === "paused" || renderCtl === "pause_requested") {
+        await resumeRender(projectId);
+        setRenderCtl("running");
+      } else {
+        await pauseRender(projectId);
+        setRenderCtl("pause_requested");
+      }
+    } catch (e: unknown) {
+      const d = (e as { response?: { data?: { detail?: unknown } } }).response?.data?.detail;
+      ui.error(`렌더 제어 실패: ${typeof d === "string" ? d : (e as Error).message}`);
+    }
+  }
+
+  async function handleCancelRender() {
+    const ok = await ui.confirm({
+      title: "렌더링 중단",
+      message: "진행 중인 렌더링을 중단합니다.\n지금까지 만든 중간 결과는 지워지고, 이전에 완성된 영상은 그대로 남습니다.",
+      variant: "danger",
+      confirmLabel: "중단",
+    });
+    if (!ok) return;
+    try {
+      await cancelRender(projectId);
+      setRenderCtl("cancelling");
+      setFullRenderMessage("중단하는 중...");
+    } catch (e: unknown) {
+      const d = (e as { response?: { data?: { detail?: unknown } } }).response?.data?.detail;
+      ui.error(`렌더 중단 실패: ${typeof d === "string" ? d : (e as Error).message}`);
+    }
+  }
+
   useWs(fullRenderTaskId, (msg) => {
     if (msg.type === "progress") {
       setFullRenderMessage((msg as any).message ?? "렌더링 중...");
@@ -1355,6 +1405,22 @@ function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorPro
         // 진행 바는 역행하지 않게 단조 증가로만 반영.
         setFullRenderPct((prev) => (pct > prev ? pct : prev));
       }
+      // #412 — 일시정지/중단 상태 표시. render_state 가 없는 일반 진행 메시지는
+      //   '일시정지 요청됨' 표시는 유지하고(아직 경계에 닿지 않음), 그 외에는 실행 중으로 본다.
+      const rs = (msg as any).render_state as string | undefined;
+      if (rs === "paused" || rs === "pause_requested" || rs === "cancelling" || rs === "running") {
+        setRenderCtl(rs);
+      } else {
+        setRenderCtl((prev) => (prev === "paused" ? "running" : prev));
+      }
+    }
+    if (msg.type === "error" && (msg as any).code === "RENDER_CANCELLED") {
+      setFullRenderStatus("idle");
+      setFullRenderTaskId(null);
+      setFullRenderPct(-1);
+      setRenderCtl("running");
+      setRenderNotice((msg as any).message ?? "렌더링을 중단했습니다.");
+      return;
     }
     if (msg.type === "complete") {
       setFullRenderStatus("done");
@@ -1392,8 +1458,32 @@ function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorPro
         } else if (s.status === "error") {
           setFullRenderStatus("error");
           setFullRenderMessage((s as any).error ?? "렌더링 실패");
+        } else if (s.status === "cancelled") {
+          setFullRenderStatus("idle");
+          setFullRenderPct(-1);
+          setRenderNotice("렌더링을 중단했습니다. 이전 결과물은 그대로 남아 있습니다.");
+        } else {
+          // #412 — 아직 진행 중인데 WS 만 끊긴 경우: 잠시 뒤 활성 렌더에 다시 붙는다.
+          window.setTimeout(() => {
+            getActiveRender(projectId).then((info) => {
+              if (attachActiveRender(info)) return;
+              // 그 사이 끝났을 수 있다 — 최종 상태를 한 번 더 확인.
+              return api.get(`/api/projects/${projectId}/render/status`).then((r2) => {
+                const s2 = r2.data as { status: string; error?: string };
+                setFullRenderPct(-1);
+                if (s2.status === "done") {
+                  setFullRenderStatus("done");
+                  setFullRenderOutputUrl(renderOutputUrl(projectId));
+                } else if (s2.status === "error") {
+                  setFullRenderStatus("error");
+                  setFullRenderMessage(s2.error ?? "렌더링 실패");
+                } else {
+                  setFullRenderStatus("idle");
+                }
+              });
+            }).catch(() => {});
+          }, 1500);
         }
-        // status가 running이면 아직 진행 중 — 아무것도 하지 않음 (WS만 끊긴 것)
       }).catch(() => {});
     }
     setFullRenderTaskId(null);
@@ -2015,26 +2105,10 @@ function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorPro
     const t = setTimeout(() => {
       timers.delete(sceneId);
       pendingNarration.current.delete(sceneId);
-      // #stale-write — 서버가 돌려준 narration_rev 를 로컬에도 반영한다.
-      // 이걸 안 하면 로컬 사본이 낡은 rev 를 계속 들고 있어, 주기적 전체 push 가
-      // "옛 리비전 + 새 텍스트" 로 서버에 거부당해 편집이 반영되지 않는다.
-      patchScene(projectId, sceneId, { narration_text: text })
-        .then((updated: any) => {
-          const rev = updated?.narration_rev;
-          // 로컬 캐시(IndexedDB)에도 최종 텍스트 + rev 를 한 번에 기록.
-          // 타이핑 중이 아니라 디바운스 종료 시점이므로 네트워크 3 회가 1 회로 줄어든다.
-          const patch: Record<string, unknown> = { narration_text: text };
-          if (typeof rev === "number") {
-            patch.narration_rev = rev;
-            updateScene(sceneId, { narration_rev: rev } as any);
-          }
-          // 로컬 캐시만 갱신 — 서버는 바로 위 patchScene 이 이미 반영했다.
-          void _localUpdateScene(projectId, sceneId, patch);
-        })
-        .catch(() => {
-          // 서버 실패 시에도 로컬에는 남겨 둔다(오프라인 편집 보호).
-          void _localUpdateScene(projectId, sceneId, { narration_text: text });
-        });
+      // #stale-write — patchScene + 서버 narration_rev 의 store·로컬 캐시 반영(실패 시 로컬만 보존).
+      //   타이핑 중이 아니라 디바운스 종료 시점이므로 네트워크 3 회가 1 회로 줄어든다.
+      //   모바일 검토 모드의 나레이션 수정 다이얼로그와 같은 함수(#432).
+      void persistSceneNarration(projectId, sceneId, text);
     }, 800);
     timers.set(sceneId, t);
   }
@@ -2060,23 +2134,11 @@ function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorPro
   //     완료/진행률/최신 메타 재조회는 전체 재생성과 동일한 regenTtsTaskId useWs 구독이 처리한다.
   async function handleRegenTts(sceneId: number) {
     const scene = scenes.find((s) => s.scene_id === sceneId);
-    // 세그먼트 또는 레거시 narration_text 중 하나라도 텍스트가 있으면 대상.
-    const hasText =
-      (scene?.narration_segments || []).some((seg) => seg.text?.trim()) ||
-      !!scene?.narration_text?.trim();
-    if (!hasText) return;
-    updateSceneTts(sceneId, { audio_url: "", duration_sec: 0, status: "generating", synced: false });
-    // 미리보기 캐시 무효화 — TTS 길이가 바뀌면 영상 길이도 다시 맞춰야 함.
-    await _invalidateScenePreview(projectId, sceneId);
-    try {
-      // voice_name 미전달 → 서버가 프로젝트 tts_voice 기본 + 세그먼트별 개별 voice 존중.
-      const taskId = await generateTts(projectId, [sceneId], true);
-      setRegenTtsTaskId(taskId);
-      // 진행률/완료(getProject 재조회 → store 반영 → 미리보기 트리거)는 regenTtsTaskId useWs 담당.
-    } catch (e: unknown) {
-      updateSceneTts(sceneId, { audio_url: "", duration_sec: 0, status: "error", synced: false });
-      ui.error(`TTS 생성 실패: ${(e as Error).message}`);
-    }
+    // 대상 판정(세그먼트/레거시 텍스트) · generating 표시 · 미리보기 캐시 무효화 · generateTts(force)
+    //   · 실패 시 error 표시+토스트는 모바일 검토 모드와 같은 공용 함수(#432).
+    const taskId = await startSceneTtsRegen(projectId, scene);
+    // 진행률/완료(getProject 재조회 → store 반영 → 미리보기 트리거)는 regenTtsTaskId useWs 담당.
+    if (taskId) setRegenTtsTaskId(taskId);
   }
 
   // 모든 씬의 모든 나레이션 세그먼트를 일괄 재생성한다.
@@ -2231,8 +2293,21 @@ function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorPro
     setFullRenderMessage("서버에 footage 업로드 준비 중...");
     setFullRenderPct(-1);
     setFullRenderOutputUrl(null);
+    setRenderCtl("running");
+    setRenderNotice("");
     // 영상만 렌더링(skipSubtitle)이면 SBV 를 만들지 않으므로 결과 카드에서 자막 링크를 숨긴다.
     setFullRenderHasSubtitle(!opts?.skipSubtitle);
+
+    // #412 — 이 프로젝트에 이미 렌더가 돌고 있으면 새로 시작하지 않고 그 렌더에 이어 붙는다.
+    try {
+      const info = await getActiveRender(projectId);
+      if (attachActiveRender(info)) {
+        ui.info("이미 진행 중인 렌더링이 있어 그 진행 상황을 이어서 보여줍니다.", 4000);
+        return;
+      }
+    } catch {
+      // 조회 실패는 무시 — 서버가 시작 요청에서 다시 막는다(409).
+    }
 
     try {
       // 1. 프로젝트 서버 등록(upsert) — footage_exists 확인용. 씬 메타는 각 편집 액션이
@@ -2277,6 +2352,19 @@ function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorPro
       const taskId = await startRender(projectId, { skipSubtitle: !!opts?.skipSubtitle, watermark: renderWatermark });
       setFullRenderTaskId(taskId);
     } catch (e: unknown) {
+      // #412 — 409: 그 사이 다른 탭 등에서 렌더가 시작됨 → 그 렌더에 이어 붙는다.
+      const resp = (e as { response?: { status?: number; data?: { detail?: unknown } } }).response;
+      if (resp?.status === 409) {
+        const d = resp.data?.detail as { message?: string } | string | undefined;
+        const info = await getActiveRender(projectId).catch(() => null);
+        if (info && attachActiveRender(info)) {
+          ui.info(typeof d === "string" ? d : (d?.message ?? "이미 진행 중인 렌더링이 있습니다."), 4000);
+          return;
+        }
+        setFullRenderStatus("error");
+        setFullRenderMessage(typeof d === "string" ? d : (d?.message ?? "이미 진행 중인 렌더링이 있습니다."));
+        return;
+      }
       setFullRenderStatus("error");
       setFullRenderMessage((e as Error).message ?? "렌더링 준비 실패");
     }
@@ -2654,42 +2742,19 @@ function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorPro
     if (!project) return;
     const scene = project.scenes.find((s) => s.scene_id === sceneId);
     if (!scene) return;
-    const speed = computeAutoFootageSpeed(scene, serverFootage);
-    if (speed === null) {
-      // null 사유가 둘이라 구분해서 안내한다 — "이미 충분히 김"은 정상이므로 error 가 아니다.
-      const ttsDur = getSceneTtsDuration(scene);
-      const rawDur = getSceneRawFootageDuration(scene, serverFootage);
-      // 판정과 같은 기준(현재 배속 적용 후 재생 길이)으로 안내한다.
-      const playDur = rawDur !== null ? speedOutputDuration(rawDur, getSceneSpeedSpec(scene)) : null;
-      if (ttsDur > 0 && playDur !== null && playDur >= ttsDur + AUTO_SPEED_MARGIN_SEC) {
-        ui.info(`영상이 이미 나레이션보다 깁니다 (영상 ${playDur.toFixed(1)}초 / 나레이션 ${ttsDur.toFixed(1)}초). 그대로 둡니다.`);
-      } else {
-        ui.error("이 씬은 자동 맞춤 대상이 아닙니다. TTS와 영상(clip)이 모두 있어야 합니다.");
-      }
+    // 판정(대상 아님/이미 김/이미 맞춤 안내)과 speed·오버레이 재조정 patch 산출은
+    //   모바일 검토 모드와 같은 공용 함수(#432).
+    const plan = planSceneAutoFit(scene, serverFootage);
+    if (plan.kind === "skip") {
+      if (plan.level === "info") ui.info(plan.message);
+      else ui.error(plan.message);
       return;
     }
-    const oldSpeed = scene.footage_speed ?? 1.0;
-    if (oldSpeed === speed) {
-      ui.info(`이미 맞춰져 있습니다 (${speed.toFixed(2)}배).`);
-      return;
-    }
-    // footage_speed 변경 시 오버레이 출력 타임라인도 함께 재조정(씬 밖 밀림 방지).
-    const rescaled = rescaleSceneOverlayTimingsForSpeed(
-      scene, { footage_speed: speed }, getSceneRawFootageDuration(scene, serverFootage),
-    );
-    const patch: Partial<SceneCard> = {
-      footage_speed: speed,
-      text_overlays: rescaled.text_overlays,
-      shape_overlays: rescaled.shape_overlays,
-      graphic_overlays: rescaled.graphic_overlays,
-      image_overlays: rescaled.image_overlays,
-      mosaic_overlays: rescaled.mosaic_overlays,
-    };
+    const { oldSpeed, speed, patch } = plan;
     commitProjectHistory();
-    updateScene(sceneId, patch);
     try {
-      await _localUpdateScene(projectId, sceneId, patch);
-      await patchScene(projectId, sceneId, patch).catch(() => {});
+      // store(updateScene) → 로컬 캐시 → 서버(patchScene) 순 반영.
+      await applySceneAutoFitPatch(projectId, sceneId, patch);
     } catch (e) {
       console.error("[autoFitSceneSpeed] 저장 실패:", e);
       ui.error(`속도 저장에 실패했습니다: ${(e as Error).message}`);
@@ -3212,6 +3277,13 @@ function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorPro
               onClick={() => togglePanel("effects")}
               title="효과 추가 패널"
             >✨ 효과</button>
+            {/* #425 — TTS 대본 패널(텍스트만 한 줄씩 보며 수정, TTS 자동 생성 없음) */}
+            <button
+              type="button"
+              style={{ ...styles.panelToggleBtn, ...(scriptPanelOpen ? styles.panelToggleOn : {}) }}
+              onClick={() => setScriptPanelOpen(!scriptPanelOpen)}
+              title="모든 씬의 TTS 텍스트를 한 줄씩 보며 수정"
+            >📝 대본</button>
             {/* #316 — 자연어 편집 AI 패널 토글 (Gemini). 기본 숨김 — lib/features.ts */}
             {GEMINI_ENABLED && (
             <button
@@ -3418,6 +3490,16 @@ function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorPro
                     🎵 BGM 편집
                   </button>
                 )}
+                {/* #431 — 유튜브 업로드 준비: 제목·설명·태그 + 썸네일(최대 3개)을 Claude 에게 요청해 만든다. */}
+                {onOpenPublish && (
+                  <button
+                    style={styles.secondaryActionBtn}
+                    onClick={onOpenPublish}
+                    title="유튜브 업로드용 제목·설명·태그와 썸네일(최대 3개)을 대화형으로 만들기"
+                  >
+                    📺 업로드 준비
+                  </button>
+                )}
                 {/* #406 — 현재 프로젝트를 템플릿으로 저장.
                     원본 영상은 제외되고 씬 구조 + 자막 + 오버레이 + BGM 만 저장된다.
                     저장된 템플릿은 홈 화면 '템플릿으로 만들기' 에서 새 프로젝트 출발점으로 사용. */}
@@ -3490,10 +3572,43 @@ function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorPro
                     <div style={{ width: `${fullRenderPct}%`, height: "100%", background: "#6366f1", transition: "width 0.3s ease" }} />
                   </div>
                 )}
-                <div>
-                  {fullRenderMessage}
-                  {fullRenderPct >= 0 && <span style={{ color: "#6366f1", marginLeft: 6 }}>{fullRenderPct}%</span>}
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ flex: 1, minWidth: 0 }}>
+                    {renderCtl === "paused" && <span style={{ color: "#fbbf24", marginRight: 6 }}>⏸ 일시정지됨</span>}
+                    {fullRenderMessage}
+                    {fullRenderPct >= 0 && <span style={{ color: "#6366f1", marginLeft: 6 }}>{fullRenderPct}%</span>}
+                  </span>
+                  {/* #412 — 렌더 제어. 업로드 준비 단계(task 없음)에서는 숨긴다. */}
+                  {fullRenderStatus === "rendering" && fullRenderTaskId && (
+                    <>
+                      <button
+                        style={{ ...styles.secondaryActionBtn, padding: "2px 10px", fontSize: 12 }}
+                        onClick={handlePauseResumeRender}
+                        disabled={renderCtl === "cancelling"}
+                        title={renderCtl === "paused" || renderCtl === "pause_requested"
+                          ? "렌더링을 이어서 진행합니다"
+                          : "지금 처리 중인 작업 단위(씬·단계)가 끝나면 멈춥니다. 워터마크 삽입 중이면 그 단계가 끝난 뒤 멈춥니다."}
+                      >
+                        {renderCtl === "paused" ? "▶ 재개"
+                          : renderCtl === "pause_requested" ? "▶ 재개 (일시정지 대기 중)"
+                          : "⏸ 일시정지"}
+                      </button>
+                      <button
+                        style={{ ...styles.secondaryActionBtn, padding: "2px 10px", fontSize: 12, color: "#f87171", borderColor: "#7f1d1d" }}
+                        onClick={handleCancelRender}
+                        disabled={renderCtl === "cancelling"}
+                        title="렌더링을 중단합니다(확인 창이 뜹니다)"
+                      >
+                        {renderCtl === "cancelling" ? "중단하는 중..." : "■ 중단"}
+                      </button>
+                    </>
+                  )}
                 </div>
+              </div>
+            )}
+            {fullRenderStatus === "idle" && renderNotice && (
+              <div style={{ padding: "6px 12px", fontSize: 12, color: "#fbbf24", background: "#111" }}>
+                {renderNotice}
               </div>
             )}
             {/* #294 — 렌더 완료 결과: 작은 한 줄 링크 대신 미리보기 + 길이 + 다운로드 카드. */}
@@ -4227,6 +4342,24 @@ function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm }: EditorPro
               // 위해 nlEditApplyTick 을 bump 하면 위 effect 가 모든 씬 preview-cache 를 삭제하고
               // previewTrigger 를 올려 자동으로 새 영상이 뜬다.
               // (zustand 의 bumpNlEditApplyTick 은 NlEditorPanel 내부에서 이미 호출됨.)
+            }}
+          />
+        )}
+
+        {/* #425 — TTS 대본 패널. 저장은 씬 카드 대본 편집과 같은 handleNarrationChange 경로. */}
+        {scriptPanelOpen && (
+          <NarrationScriptPanel
+            projectId={projectId}
+            scenes={scenes}
+            onClose={() => setScriptPanelOpen(false)}
+            onCommitNarration={(sceneId, text) => handleNarrationChange(sceneId, text)}
+            onSelectScene={(sid) => {
+              selectScene(sid);
+              setSelectedSceneIds(new Set());
+              requestAnimationFrame(() => {
+                const el = document.querySelector(`[data-scene-id="${sid}"]`);
+                el?.scrollIntoView({ behavior: "smooth", block: "center" });
+              });
             }}
           />
         )}
@@ -6454,6 +6587,13 @@ function SceneInsertHandle({ onClick, onPickFromLibrary, onInsertImage }: { onCl
   );
 }
 
+/** #426 — 씬별 TTS 말투 입력 UI 표시 여부.
+ *  Chirp3-HD 는 말투 지시문(SynthesisInput.prompt)을 거부하고(400 "Prompt is only supported for
+ *  Gemini TTS."), google_provider 가 말투를 버리고 다시 합성한다. Typecast 는 값을 넘기지 않는다.
+ *  입력해도 결과가 바뀌지 않아 혼란스러우므로 가린다. tts_emotion 필드·API·합성 경로와 저장된 값은
+ *  그대로 두었으니, 말투를 받는 보이스(Gemini TTS 등)를 붙이면 true 로 되돌리면 된다. */
+const SHOW_TTS_EMOTION_UI = false;
+
 /** #tts-emotion — 자주 쓰는 말투 프리셋.
  *  value 가 Chirp3-HD 의 SynthesisInput.prompt 로 그대로 전달된다.
  *  빈 문자열은 "지시 없음"(기본 톤). */
@@ -7243,6 +7383,8 @@ function SceneItem({ projectId, scene, isSelected, isMultiSelected, isHighlighte
           Chirp3-HD 의 SynthesisInput.prompt 로 전달된다. 프리셋 버튼으로 빠르게 넣고,
           입력칸에서 자유롭게 고칠 수 있다. 값을 바꾸면 TTS 를 다시 생성해야 반영된다. */}
       {(() => {
+        // #426 — 지금 쓸 수 있는 보이스(Chirp3-HD·Typecast)는 말투를 반영하지 않으므로 입력 UI 를 가린다.
+        if (!SHOW_TTS_EMOTION_UI) return null;
         const hasTtsContent = Boolean(
           (scene.narration_text && scene.narration_text.trim()) ||
           (scene.narration_segments || []).some((s) => s.text && s.text.trim())

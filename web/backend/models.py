@@ -809,6 +809,67 @@ class Speaker(BaseModel):
     note: str = ""                     # 메모 (역할 설명 등). 렌더에 영향 없음.
 
 
+# ── #431 — 유튜브 업로드 준비 (제목·설명·태그 + 썸네일 최대 3개) ─────────────
+# 백엔드는 LLM 을 호출하지 않는다. 사용자 요청은 PublishRequest 로 쌓이고,
+# Claude Code 에이전트가 GET /publish/agent-queue 로 읽어 결과를 PATCH 한 뒤 resolve 한다.
+# 썸네일은 레이아웃 JSON(src/thumbnail_render.py 스키마) + 서버 PIL 렌더 PNG.
+
+class PublishMetadata(BaseModel):
+    title: str = ""
+    description: str = ""
+    tags: list[str] = Field(default_factory=list)
+    updated_at: str = ""
+    updated_by: str = ""                     # "user" | "agent"
+
+
+class PublishThumbnail(BaseModel):
+    id: str                                  # uuid4 hex
+    label: str = ""                          # "A안" 같은 사용자용 이름
+    layout: dict = Field(default_factory=dict)
+    image_filename: Optional[str] = None     # web/data/{pid}/publish/thumbnails/ 안 파일명
+    image_url: Optional[str] = None          # 캐시 무력화용 ?v= 포함
+    size_bytes: int = 0
+    rendered_at: Optional[str] = None
+    render_error: Optional[str] = None
+    render_warnings: list[str] = Field(default_factory=list)
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class PublishFrame(BaseModel):
+    """썸네일 재료용 프레임 캡처 1장."""
+    id: str
+    filename: str                            # web/data/{pid}/publish/frames/ 안 파일명
+    url: str
+    path: str                                # 에이전트가 바로 열 수 있는 절대경로
+    scene_id: Optional[int] = None
+    source_file: str = ""                    # footage 루트 파일명
+    time_sec: float = 0.0                    # 원본 파일 기준 시각
+    created_at: str = ""
+
+
+class PublishRequest(BaseModel):
+    """사용자 → 에이전트 요청 1건 (대화 1턴)."""
+    id: str
+    target: Literal["metadata", "thumbnail"]
+    # target=thumbnail 일 때 대상 슬롯. None 이면 "새 썸네일을 만들어 달라" 는 뜻.
+    thumbnail_id: Optional[str] = None
+    message: str
+    status: Literal["open", "done"] = "open"
+    created_at: str = ""
+    author: str = "user"
+    resolved_at: Optional[str] = None
+    resolved_by: Optional[str] = None
+    resolution_note: Optional[str] = None    # 에이전트의 답변/처리 요약 (대화 응답으로 표시)
+
+
+class PublishState(BaseModel):
+    metadata: PublishMetadata = Field(default_factory=PublishMetadata)
+    thumbnails: list[PublishThumbnail] = Field(default_factory=list)
+    frames: list[PublishFrame] = Field(default_factory=list)
+    requests: list[PublishRequest] = Field(default_factory=list)
+
+
 class Project(BaseModel):
     # 옛 필드명(force_sibling_dissolve)을 별칭으로 받아 새 필드(force_split_scene_dissolve)에
     # 매핑한다. populate_by_name=True로 새 이름·옛 이름 양쪽 입력 모두 허용.
@@ -862,15 +923,66 @@ class Project(BaseModel):
     # 빈 문자열이면 호출 시점에 pricing.json `default_model` 로 폴백한다
     # (기존 프로젝트 데이터와 회귀 안전).
     gemini_model: str = "gemini-2.5-flash"
+    # ── #431 — 유튜브 업로드 준비. None 이면 아직 시작 안 함(기존 프로젝트 회귀 안전).
+    # register(전체 push) 는 이 키를 건드리지 않는다 — publish 라우터만 갱신한다.
+    publish: Optional[PublishState] = None
 
 
 # ── Request / Response bodies ──────────────────────────────────────────────
 
-class CreateProjectRequest(BaseModel):
+class FootageImportOptions(BaseModel):
+    """#414 — footage_dir 파일을 studio_assets 로 등록할 때의 선택 옵션.
+
+    - import_types: 등록할 종류만 지정 (예 ["video"]). None/빈 목록이면 전 종류.
+    - exclude_ext : 등록에서 뺄 확장자 (예 [".jpg"], 점·대소문자 무관). None/빈 목록이면 제외 없음.
+    - filenames   : 등록할 파일명 목록(폴더 바로 아래 파일명). None 이면 전부,
+                    빈 목록이면 아무것도 등록하지 않음.
+    모든 필드가 None 이면 기존 import-existing 과 동일하게 전부 등록한다(하위호환).
+    """
+    import_types: Optional[list[Literal["video", "image", "audio"]]] = None
+    exclude_ext: Optional[list[str]] = None
+    filenames: Optional[list[str]] = None
+
+
+class FootageImportSkip(BaseModel):
+    """#414 — 등록에서 건너뛴 파일과 이유.
+
+    reason 코드: already_registered(이미 등록됨) / unsupported_ext(지원하지 않는 형식) /
+    excluded_type(import_types 밖) / excluded_ext(exclude_ext 해당) /
+    not_selected(filenames 에 없음) / not_found(filenames 에 있으나 폴더에 없음)
+    """
+    filename: str
+    reason: str
+    detail: str = ""
+
+
+class FootageImportResult(BaseModel):
+    """#414 — footage_dir 등록 결과 요약."""
+    imported: int = 0
+    # 종류별 새로 등록된 개수 {"video": n, "image": n, "audio": n}
+    counts: dict[str, int] = Field(default_factory=lambda: {"video": 0, "image": 0, "audio": 0})
+    skipped_files: list[FootageImportSkip] = Field(default_factory=list)
+    # 읽지 않은 하위 폴더 이름 (하위 폴더는 등록 대상이 아님)
+    skipped_dirs: list[str] = Field(default_factory=list)
+    # 등록 자체를 못 한 경우의 사유 (예: 폴더 없음). 정상이면 "".
+    error: str = ""
+
+
+class CreateProjectRequest(FootageImportOptions):
     name: str
     footage_dir: str = ""
     scenario_text: str = ""
     auto_footage_dir: bool = False  # True면 footage_dir을 web/data/{id}/footage/로 자동 설정
+    # #414 — import_types / exclude_ext / filenames 는 FootageImportOptions 에서 상속.
+    # footage_dir 을 직접 준 경우(auto_footage_dir=False)에만 생성 직후 studio_assets 등록에 쓰인다.
+
+
+class CreateProjectResponse(Project):
+    """#414 — 기존 Project 응답 필드 + footage_dir 등록 결과(footage_import).
+
+    footage_dir 을 주지 않았거나 auto_footage_dir 이면 footage_import 는 None.
+    """
+    footage_import: Optional[FootageImportResult] = None
 
 
 class ParseScenarioRequest(BaseModel):
@@ -1142,6 +1254,8 @@ class FootageItem(BaseModel):
     # #289/#290 — audio 파일 타입 추가. 클라이언트는 file_type으로 video/image/audio를 구분한다.
     file_type: Literal["video", "image", "audio"]
     chunks: list[FootageChunk] = Field(default_factory=list)
+    # #414 — studio_assets 에 등록된 파일인지 여부
+    registered: bool = False
 
 
 # ── WebSocket messages ─────────────────────────────────────────────────────

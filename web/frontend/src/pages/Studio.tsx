@@ -50,6 +50,7 @@ import SceneSearchPanel, { type SceneSearchPick } from "../components/SceneSearc
 import MarkerCommentBar from "../components/MarkerCommentBar";
 // #429 — YouTube 주소로 푸티지(영상·썸네일) 가져오기 탭.
 import YoutubeImportTab from "../components/YoutubeImportTab";
+import ImageUrlImportTab from "../components/ImageUrlImportTab";
 
 // 2026-06 — Setup/Editor 의 GEMINI_MODELS 목록과 동기화 유지(주석 책임).
 const STUDIO_GEMINI_MODELS: { value: string; label: string }[] = [
@@ -59,7 +60,7 @@ const STUDIO_GEMINI_MODELS: { value: string; label: string }[] = [
 ];
 const STUDIO_DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
 
-type Tab = "record" | "presentation" | "youtube" | "assets";
+type Tab = "record" | "presentation" | "youtube" | "image_url" | "assets";
 
 // footage 스튜디오 간 복사/붙여넣기 클립보드 (localStorage 직렬화).
 type StudioClipboardEntry = {
@@ -249,14 +250,15 @@ export default function Studio({ projectId, projectName, onGoToScenario, onBack,
   }
 
   // #429 — YouTube 가져오기 완료. 서버가 studio_assets 등록을 끝냈으므로 최신본을 받아 반영.
-  async function handleYoutubeImported() {
+  async function handleYoutubeImported(switchTab: boolean) {
     try {
       const p = await getProject(projectId);
       setAssets(p.studio_assets);
     } catch (e) {
       console.warn("[youtube] 자산 목록 갱신 실패:", e);
     }
-    setTab("assets");
+    // 일부 실패 시에는 실패 행을 볼 수 있게 탭을 유지한다.
+    if (switchTab) setTab("assets");
   }
 
   async function handleDeleteAsset(assetId: string) {
@@ -518,7 +520,7 @@ export default function Studio({ projectId, projectName, onGoToScenario, onBack,
       <div style={s.tabs}>
         {/* #313 — presentation 탭을 활성화. PDF/HTML 을 브라우저에서 직접
             캡처하여 백엔드 Playwright 호출(=비용)을 건너뛴다. */}
-        {(["record", "presentation", "youtube", "assets"] as Tab[]).map((t) => (
+        {(["record", "presentation", "youtube", "image_url", "assets"] as Tab[]).map((t) => (
           <button
             key={t}
             style={{ ...s.tab, ...(tab === t ? s.tabActive : {}) }}
@@ -527,6 +529,7 @@ export default function Studio({ projectId, projectName, onGoToScenario, onBack,
             {t === "record" && "화면 녹화"}
             {t === "presentation" && "프레젠테이션"}
             {t === "youtube" && "YouTube 가져오기"}
+            {t === "image_url" && "이미지 URL"}
             {t === "assets" && `footage 목록 (${assets.length})`}
           </button>
         ))}
@@ -553,6 +556,12 @@ export default function Studio({ projectId, projectName, onGoToScenario, onBack,
         )}
         {tab === "youtube" && (
           <YoutubeImportTab
+            projectId={projectId}
+            onImported={handleYoutubeImported}
+          />
+        )}
+        {tab === "image_url" && (
+          <ImageUrlImportTab
             projectId={projectId}
             onImported={handleYoutubeImported}
           />
@@ -793,6 +802,24 @@ function AssetsTab({
   const [labelBannerDismissed, setLabelBannerDismissed] = useState(false);
   // #299 DoD 4 — 자산 정렬 모드.
   const [sortMode, setSortMode] = useState<"default" | "unlabeled-first">("default");
+  // 자산 종류 필터 — 기기에 기억(localStorage). 목록 표시·전체선택·라벨 복사가 이 필터를 따른다.
+  type TypeFilter = "all" | FootageAsset["asset_type"];
+  const TYPE_FILTER_KEY = "studio_asset_type_filter";
+  const [typeFilter, setTypeFilter] = useState<TypeFilter>(() => {
+    try {
+      const v = localStorage.getItem(TYPE_FILTER_KEY);
+      return v === "video" || v === "image" || v === "audio" ? v : "all";
+    } catch { return "all"; }
+  });
+  function changeTypeFilter(v: TypeFilter) {
+    setTypeFilter(v);
+    try { localStorage.setItem(TYPE_FILTER_KEY, v); } catch { /* ignore */ }
+  }
+  const typeCounts = {
+    video: assets.filter((a) => a.asset_type === "video").length,
+    image: assets.filter((a) => a.asset_type === "image").length,
+    audio: assets.filter((a) => a.asset_type === "audio").length,
+  };
 
   // ── 분할 출처 추적 (split_from / has_splits) ─────────────────────────────
   // 두 필드는 백엔드 FootageAsset 에 추가된 신규 선택 필드다. 손으로 관리하는
@@ -823,14 +850,16 @@ function AssetsTab({
   // #299 — 라벨이 비어있는 자산 수.
   const unlabeledCount = assets.filter((a) => !a.label).length;
   // #299 DoD 4 — 정렬 적용된 표시용 목록 (원본 assets 는 보존).
+  const filteredAssets = typeFilter === "all" ? assets : assets.filter((a) => a.asset_type === typeFilter);
   const displayedAssets =
     sortMode === "unlabeled-first"
-      ? [...assets].sort((a, b) => Number(!!a.label) - Number(!!b.label))
-      : assets;
+      ? [...filteredAssets].sort((a, b) => Number(!!a.label) - Number(!!b.label))
+      : filteredAssets;
 
   // 실제 선택된 자산 — 선택 id 와 살아있는 assets 의 교집합. 삭제 후 남은
   // 유령 id 는 여기서 자연히 걸러지므로 화면 숫자와 요청 건수가 항상 일치한다.
-  const selectedAssets = assets.filter((a) => selectedIds.has(a.asset_id));
+  // 종류 필터로 숨겨진 자산은 선택 삭제 대상에서 뺀다(보이지 않는 자산이 지워지지 않도록).
+  const selectedAssets = filteredAssets.filter((a) => selectedIds.has(a.asset_id));
   // 전체선택/해제는 **현재 표시 중인 목록** 기준으로 동작한다.
   const allDisplayedSelected =
     displayedAssets.length > 0 && displayedAssets.every((a) => selectedIds.has(a.asset_id));
@@ -1415,6 +1444,20 @@ function AssetsTab({
               {bulkDeleting ? "제거 중…" : `선택 삭제 (${selectedAssets.length})`}
             </button>
           )}
+          {/* 자산 종류 필터. */}
+          {assets.length > 0 && (
+            <select
+              style={{ ...s.sortSelect, ...(typeFilter !== "all" ? { borderColor: "#2563eb", color: "#93c5fd" } : {}) }}
+              value={typeFilter}
+              onChange={(e) => changeTypeFilter(e.target.value as TypeFilter)}
+              title="자산 종류로 거르기"
+            >
+              <option value="all">종류: 전체 ({assets.length})</option>
+              <option value="video">동영상만 ({typeCounts.video})</option>
+              <option value="image">이미지만 ({typeCounts.image})</option>
+              <option value="audio">오디오만 ({typeCounts.audio})</option>
+            </select>
+          )}
           {/* #299 DoD 4 — 정렬 옵션. */}
           {assets.length > 0 && (
             <select
@@ -1563,6 +1606,12 @@ function AssetsTab({
           footage가 없습니다. 녹화하거나 프레젠테이션을 캡처하세요.
         </p>
       )}
+      {!loading && assets.length > 0 && displayedAssets.length === 0 && (
+        <p style={{ color: "#555", textAlign: "center", marginTop: 40 }}>
+          이 종류의 자산이 없습니다.{" "}
+          <button style={s.bannerActionBtn} onClick={() => changeTypeFilter("all")}>전체 보기</button>
+        </p>
+      )}
 
       <div style={s.assetList}>
         {displayedAssets.map((asset) => {
@@ -1613,7 +1662,8 @@ function AssetsTab({
                 ) : (
                   <span style={s.badge}>{sourceLabel[asset.source] ?? asset.source}</span>
                 )}
-                {asset.source === "youtube" && asset.source_url && (
+                {/* YouTube 영상·썸네일, 이미지 URL 가져오기 모두 원본 주소 링크 표시. */}
+                {asset.source_url && (
                   <a
                     href={asset.source_url}
                     target="_blank"

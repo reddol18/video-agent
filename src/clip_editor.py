@@ -25,6 +25,20 @@ NARRATION_TIMELINE_PATH = "output/narration/narration_timeline.json"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".jfif"}
 
 
+def _ctx_bound(fn: Callable) -> Callable:
+    """#412 — 호출 시점의 contextvars 컨텍스트를 ThreadPoolExecutor 워커로 넘긴다.
+
+    웹 렌더는 컨텍스트에 실린 렌더 job 으로 자식 ffmpeg 프로세스를 추적(중단 시 종료)하는데,
+    ThreadPoolExecutor 는 컨텍스트를 전파하지 않는다. 실행 내용·결과는 바뀌지 않는다.
+    """
+    import contextvars
+    ctx = contextvars.copy_context()
+
+    def _call(*args, **kwargs):
+        return ctx.copy().run(fn, *args, **kwargs)
+    return _call
+
+
 @lru_cache(maxsize=1)
 def _detect_h264_encoder() -> str:
     """이 머신에서 실제로 동작하는 H.264 인코더 이름을 한 번만 탐지해 캐시한다.
@@ -1403,6 +1417,44 @@ def _overlay_text_pad(video_height: int) -> int:
     return max(8, int(round(_OVERLAY_TEXT_PAD_AT_1080 * video_height / 1080)))
 
 
+# #411: 텍스트 PNG 렌더 속도 개선 스위치. 문제가 생기면 False 로 옛 경로 복귀.
+#   GLOW_CROP_BLUR    — 글로우 블러를 글자 주변 크롭에만 적용(픽셀 동일 설계)
+#   OUTLINE_MASK_PASTE — 외곽선을 글자 마스크 1회 래스터화 + 오프셋 paste 로 그림
+#                        (한 줄 텍스트는 동일, 여러 줄이 서로 겹칠 때만 ±1 반올림 차 가능)
+_OVERLAY_GLOW_CROP_BLUR = True
+_OVERLAY_OUTLINE_MASK_PASTE = True
+
+
+def _glow_blur_crop_box(layer, iterations: int, width: int, height: int):
+    """글로우 블러를 적용할 크롭 박스를 돌려준다.
+
+    반환: ``()`` = 잉크 없음, ``None`` = 전체 캔버스 경로 사용, 그 외 (x0, y0, x1, y1).
+    ImageFilter.BLUR 는 5×5 커널이라 1회당 2px 까지만 번진다. 잉크 bbox 에서
+    2·iterations 보다 멀리 떨어진 픽셀은 원래 경로에서도 끝까지 0 이므로, 그보다
+    넉넉한 패딩으로 자르면 크롭 가장자리 처리와 무관하게 결과가 같다.
+    """
+    bbox = None
+    # 알파가 0 으로 반올림돼도 RGB 가 남는 픽셀까지 포함하도록 모든 밴드를 합친다.
+    for band in layer.split():
+        b = band.getbbox()
+        if b is None:
+            continue
+        if bbox is None:
+            bbox = b
+        else:
+            bbox = (min(bbox[0], b[0]), min(bbox[1], b[1]), max(bbox[2], b[2]), max(bbox[3], b[3]))
+    if bbox is None:
+        return ()
+    pad = 2 * iterations + 8
+    x0 = max(0, bbox[0] - pad)
+    y0 = max(0, bbox[1] - pad)
+    x1 = min(width, bbox[2] + pad)
+    y1 = min(height, bbox[3] + pad)
+    if (x1 - x0) * (y1 - y0) >= 0.8 * width * height:
+        return None
+    return (x0, y0, x1, y1)
+
+
 def _render_overlay_png(
     overlay: dict,
     video_width: int,
@@ -1476,9 +1528,25 @@ def _render_overlay_png(
         glow_layer = Image.new("RGBA", (video_width, video_height), (0, 0, 0, 0))
         glow_draw = ImageDraw.Draw(glow_layer)
         _draw_text_with_bold(glow_draw, (tx, ty), text, font, (glow_r, glow_g, glow_b, alpha), synthetic_bold)
-        for _ in range(glow_radius):
-            glow_layer = glow_layer.filter(ImageFilter.BLUR)
-        img = Image.alpha_composite(img, glow_layer)
+        crop_box = (
+            _glow_blur_crop_box(glow_layer, glow_radius, video_width, video_height)
+            if _OVERLAY_GLOW_CROP_BLUR else None
+        )
+        if crop_box == ():
+            # 잉크가 전혀 없음 — 0 을 블러·합성해도 0 이므로 건너뛴다(결과 동일).
+            pass
+        elif crop_box is None:
+            for _ in range(glow_radius):
+                glow_layer = glow_layer.filter(ImageFilter.BLUR)
+            img = Image.alpha_composite(img, glow_layer)
+        else:
+            # #411: 글자 주변만 잘라 블러. BLUR(5×5) 1회는 2px 까지만 번지므로
+            # 패딩(2·반복수+8) 바깥은 원래 경로에서도 끝까지 0 이다 → 픽셀 동일.
+            part = glow_layer.crop(crop_box)
+            for _ in range(glow_radius):
+                part = part.filter(ImageFilter.BLUR)
+            # img 는 아직 완전 투명(0) — 크롭 밖은 0 위에 0 을 합성한 결과(0)와 같다.
+            img.alpha_composite(part, dest=(crop_box[0], crop_box[1]))
         draw = ImageDraw.Draw(img)
 
     # 외곽선 (그라디언트/단색 공통 — 텍스트보다 먼저 그려야 아래에 깔림)
@@ -1486,11 +1554,33 @@ def _render_overlay_png(
     outline_hex = overlay.get("outline_color", "#000000")
     or_, og, ob = _hex_to_rgb(outline_hex)
     if outline_w > 0:
-        for dx in range(-outline_w, outline_w + 1):
-            for dy in range(-outline_w, outline_w + 1):
-                if dx == 0 and dy == 0:
-                    continue
-                _draw_text_with_bold(draw, (tx + dx, ty + dy), text, font, (or_, og, ob, alpha), synthetic_bold)
+        outline_ink = (or_, og, ob, alpha)
+        if _OVERLAY_OUTLINE_MASK_PASTE:
+            # #411: 글자를 L 마스크로 1회만 래스터화하고, 원래와 같은 순서
+            # (dx→dy→합성볼드 오프셋→기준)로 같은 잉크를 paste 한다.
+            # draw.text 와 paste(color, mask) 는 같은 C 경로(ImagingFill2)를 쓴다.
+            margin = outline_w + 2  # 오프셋(±w)+합성볼드(+1)로 화면 안에 들어올 수 있는 잉크까지 담기
+            mcanvas = Image.new("L", (video_width + 2 * margin, video_height + 2 * margin), 0)
+            ImageDraw.Draw(mcanvas).text((tx + margin, ty + margin), text, font=font, fill=255, align=align)
+            mb = mcanvas.getbbox()
+            if mb is not None:
+                glyph = mcanvas.crop(mb)
+                gx0 = mb[0] - margin
+                gy0 = mb[1] - margin
+                bold_offsets = [(1, 0), (0, 1), (1, 1)] if synthetic_bold else []
+                bold_offsets.append((0, 0))
+                for dx in range(-outline_w, outline_w + 1):
+                    for dy in range(-outline_w, outline_w + 1):
+                        if dx == 0 and dy == 0:
+                            continue
+                        for sx, sy in bold_offsets:
+                            img.paste(outline_ink, (gx0 + dx + sx, gy0 + dy + sy), glyph)
+        else:
+            for dx in range(-outline_w, outline_w + 1):
+                for dy in range(-outline_w, outline_w + 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    _draw_text_with_bold(draw, (tx + dx, ty + dy), text, font, outline_ink, synthetic_bold)
 
     # 텍스트 색상 결정 (그라디언트 또는 단색)
     gradient_config = overlay.get("gradient")
@@ -2147,6 +2237,187 @@ def _render_image_overlay_layer(
     return canvas
 
 
+def _prepare_image_overlay_layers(
+    image_overlays: list[dict],
+    video_width: int,
+    video_height: int,
+) -> list[tuple]:
+    """이미지 오버레이마다 레이어를 그려 (crop_img, (x0, y0), start_sec, end_sec, ov_data) 목록을 만든다.
+
+    속도 최적화 — 전체 캔버스(예: 1920×1080 RGBA ≈ 8MB) 레이어 대신 실제 그림이 있는
+    영역(알파 bbox)만 잘라 보관하고 그 영역만 합성한다. 결과 픽셀은 기존(전체 캔버스
+    alpha_composite)과 같다 — bbox 밖은 알파 0 이라 합성해도 변화가 없기 때문.
+    """
+    overlay_layers: list[tuple] = []
+    for ov in image_overlays:
+        layer = _render_image_overlay_layer(ov, video_width, video_height)
+        if layer is None:
+            continue
+        bbox = layer.getchannel("A").getbbox()
+        if bbox is None:
+            continue  # 완전 투명 — 합성해도 변화 없음
+        crop = layer.crop(bbox)
+        del layer
+        start_sec = float(ov.get("start_sec", 0.0) or 0.0)
+        end_sec = ov.get("end_sec")
+        overlay_layers.append((crop, (bbox[0], bbox[1]), start_sec, end_sec, ov))
+    return overlay_layers
+
+
+def _probe_video_fps(src_path: str) -> float:
+    """첫 비디오 스트림의 r_frame_rate. 실패하면 30.0."""
+    fps_r = subprocess.run(
+        [ffprobe_bin(), "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=r_frame_rate",
+         "-of", "csv=p=0", src_path],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    fps_str = fps_r.stdout.strip()
+    fps = 30.0
+    if "/" in fps_str:
+        n, d = fps_str.split("/")
+        try:
+            fps = float(n) / max(float(d), 1)
+        except ValueError:
+            pass
+    elif fps_str:
+        try:
+            fps = float(fps_str)
+        except ValueError:
+            pass
+    return fps
+
+
+def _extract_overlay_audio(src_path: str, tmp_dir: str) -> "str | None":
+    """src 에 오디오가 있으면 `-c:a copy` 로 tmp_dir/audio_tmp.aac 에 뽑아 경로를 돌려준다.
+
+    오디오가 없거나 추출 결과가 비어 있으면 None(호출 측은 -an 으로 인코딩).
+    """
+    audio_check = subprocess.run(
+        [ffprobe_bin(), "-v", "error", "-select_streams", "a",
+         "-show_entries", "stream=codec_type", "-of", "csv=p=0", src_path],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if not audio_check.stdout.strip():
+        return None
+    audio_tmp = str(Path(tmp_dir) / "audio_tmp.aac")
+    subprocess.run(
+        [ffmpeg_bin(), "-y", "-i", src_path, "-vn", "-c:a", "copy", audio_tmp],
+        capture_output=True,
+    )
+    if Path(audio_tmp).exists() and Path(audio_tmp).stat().st_size > 0:
+        return audio_tmp
+    return None
+
+
+def _composite_image_overlay_frames(
+    dec_stdout,
+    enc_stdin,
+    overlay_layers: list[tuple],
+    fps: float,
+    video_width: int,
+    video_height: int,
+    clip_duration: "float | None",
+) -> int:
+    """rgb24 raw 프레임을 dec_stdout 에서 읽어 이미지 레이어를 합성한 뒤 enc_stdin 에 쓴다.
+
+    apply_image_overlays 와 #411 1b 합친 경로(apply_image_text_overlays)가 공유한다.
+    반환: 처리한 프레임 수.
+    """
+    from PIL import Image as _PILImage
+
+    frame_size = video_width * video_height * 3
+    frame_idx = 0
+    resample_lanczos = None
+    try:
+        resample_lanczos = _PILImage.Resampling.LANCZOS  # type: ignore[attr-defined]
+    except AttributeError:  # pragma: no cover
+        resample_lanczos = _PILImage.LANCZOS  # type: ignore[attr-defined]
+
+    def _with_alpha(img, alpha_scalar):
+        if alpha_scalar >= 0.999:
+            return img
+        r_, g_, b_, a_ = img.split()
+        a_scaled = a_.point(lambda v, m=alpha_scalar: int(v * m))
+        return _PILImage.merge("RGBA", (r_, g_, b_, a_scaled))
+
+    def _composite_region(base_rgb, piece, x, y):
+        """불투명 RGB 프레임의 (x, y) 영역에 RGBA piece 를 합성(화면 밖 부분은 잘라냄).
+
+        영역만 RGBA 로 바꿔 합성한 뒤 되돌려 붙인다 — 프레임 전체 RGBA 변환·합성을 피한다.
+        바탕이 불투명이라 합성 결과도 불투명 → RGB 로 되돌려도 손실이 없다.
+        """
+        pw, ph = piece.size
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(video_width, x + pw), min(video_height, y + ph)
+        if x1 <= x0 or y1 <= y0:
+            return
+        if (x0, y0, x1, y1) != (x, y, x + pw, y + ph):
+            piece = piece.crop((x0 - x, y0 - y, x1 - x, y1 - y))
+        box = (x0, y0, x1, y1)
+        region = base_rgb.crop(box).convert("RGBA")
+        region.alpha_composite(piece)
+        base_rgb.paste(region.convert("RGB"), box)
+
+    while True:
+        raw = dec_stdout.read(frame_size)
+        if len(raw) < frame_size:
+            break
+        t = frame_idx / fps
+        active = [
+            lyr for lyr in overlay_layers
+            if t >= lyr[2] and (lyr[3] is None or t <= lyr[3])
+        ]
+        if not active:
+            # 이 프레임엔 보이는 이미지가 없음 — 디코드 결과를 그대로 넘긴다(합성 생략).
+            enc_stdin.write(raw)
+            frame_idx += 1
+            continue
+        base = _PILImage.frombytes("RGB", (video_width, video_height), raw)
+        for (crop_img, (cx0, cy0), start_sec, end_sec, ov_data) in active:
+            # 이미지 오버레이 전용 변환 파라미터 (dx/dy 픽셀 오프셋, scale, alpha 배수).
+            # slide/zoom/pop 등 확장 효과가 있으면 dx/dy/scale 로 반영,
+            # fade/none 인 경우엔 dx=0/dy=0/scale=1.0 이므로 아래 fast path 로 빠진다.
+            dx, dy, scale, alpha_scalar = _compute_image_overlay_transform(
+                ov_data, t,
+                video_width=video_width,
+                video_height=video_height,
+                visual_clip_duration=clip_duration,
+            )
+            if alpha_scalar <= 0.0:
+                continue
+            # ── Fast path: 애니메이션이 없는 정상 상태(기존 fade/none 경로와 동일) ──
+            if abs(dx) < 0.5 and abs(dy) < 0.5 and abs(scale - 1.0) < 1e-3:
+                _composite_region(base, _with_alpha(crop_img, alpha_scalar), cx0, cy0)
+                continue
+
+            # ── Slow path: dx/dy 이동 + scale ──
+            # 기존 의미 유지: "전체 캔버스 레이어를 round(W*scale)×round(H*scale) 로 리사이즈해
+            # 화면 중앙에 놓고 dx/dy 만큼 민다" 를 잘린 조각(crop) 기준으로 똑같이 계산한다.
+            piece = crop_img
+            px, py = cx0, cy0
+            if abs(scale - 1.0) >= 1e-3:
+                new_w = max(1, int(round(video_width * scale)))
+                new_h = max(1, int(round(video_height * scale)))
+                sx, sy = new_w / video_width, new_h / video_height
+                cw = max(1, int(round(crop_img.width * sx)))
+                ch = max(1, int(round(crop_img.height * sy)))
+                try:
+                    piece = crop_img.resize((cw, ch), resample=resample_lanczos)
+                except Exception:
+                    piece = crop_img
+                px = (video_width - new_w) // 2 + int(round(cx0 * sx))
+                py = (video_height - new_h) // 2 + int(round(cy0 * sy))
+            if abs(dx) >= 0.5 or abs(dy) >= 0.5:
+                px += int(round(dx))
+                py += int(round(dy))
+            # alpha 배수 적용 (fade 와 slide/zoom/pop 동시 사용 시 대비).
+            _composite_region(base, _with_alpha(piece, alpha_scalar), px, py)
+        enc_stdin.write(base.tobytes())
+        frame_idx += 1
+    return frame_idx
+
+
 def apply_image_overlays(
     src_path: str,
     dst_path: str,
@@ -2173,64 +2444,18 @@ def apply_image_overlays(
     )
     tmp_dir = tempfile.mkdtemp(prefix="vag_image_overlay_")
     try:
-        from PIL import Image as _PILImage
+        from PIL import Image as _PILImage  # noqa: F401 — Pillow 없으면 여기서 실패 → src 복사
 
-        # (crop_img, (x0, y0), start_sec, end_sec, ov_data)
-        # 속도 최적화 — 전체 캔버스(예: 1920×1080 RGBA ≈ 8MB) 레이어 대신 실제 그림이 있는
-        # 영역(알파 bbox)만 잘라 보관하고 그 영역만 합성한다. 결과 픽셀은 기존(전체 캔버스
-        # alpha_composite)과 같다 — bbox 밖은 알파 0 이라 합성해도 변화가 없기 때문.
-        overlay_layers: list[tuple] = []
-        for ov in image_overlays:
-            layer = _render_image_overlay_layer(ov, video_width, video_height)
-            if layer is None:
-                continue
-            bbox = layer.getchannel("A").getbbox()
-            if bbox is None:
-                continue  # 완전 투명 — 합성해도 변화 없음
-            crop = layer.crop(bbox)
-            del layer
-            start_sec = float(ov.get("start_sec", 0.0) or 0.0)
-            end_sec = ov.get("end_sec")
-            overlay_layers.append((crop, (bbox[0], bbox[1]), start_sec, end_sec, ov))
+        overlay_layers = _prepare_image_overlay_layers(image_overlays, video_width, video_height)
 
         if not overlay_layers:
             shutil.copy2(src_path, dst_path)
             return True
 
-        fps_r = subprocess.run(
-            [ffprobe_bin(), "-v", "error", "-select_streams", "v:0",
-             "-show_entries", "stream=r_frame_rate",
-             "-of", "csv=p=0", src_path],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
-        fps_str = fps_r.stdout.strip()
-        fps = 30.0
-        if "/" in fps_str:
-            n, d = fps_str.split("/")
-            try:
-                fps = float(n) / max(float(d), 1)
-            except ValueError:
-                pass
-        elif fps_str:
-            try:
-                fps = float(fps_str)
-            except ValueError:
-                pass
-
-        audio_check = subprocess.run(
-            [ffprobe_bin(), "-v", "error", "-select_streams", "a",
-             "-show_entries", "stream=codec_type", "-of", "csv=p=0", src_path],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
-        has_audio_stream = bool(audio_check.stdout.strip())
+        fps = _probe_video_fps(src_path)
+        audio_tmp = _extract_overlay_audio(src_path, tmp_dir)
 
         overlay_out = str(Path(tmp_dir) / "image_overlay.mp4")
-        audio_tmp = str(Path(tmp_dir) / "audio_tmp.aac")
-        if has_audio_stream:
-            subprocess.run(
-                [ffmpeg_bin(), "-y", "-i", src_path, "-vn", "-c:a", "copy", audio_tmp],
-                capture_output=True,
-            )
 
         dec = subprocess.Popen(
             [ffmpeg_bin(), "-i", src_path,
@@ -2245,7 +2470,7 @@ def apply_image_overlays(
             "-r", str(fps),
             "-i", "pipe:0",
         ]
-        if has_audio_stream and Path(audio_tmp).exists() and Path(audio_tmp).stat().st_size > 0:
+        if audio_tmp:
             enc_cmd += ["-i", audio_tmp, "-map", "0:v", "-map", "1:a", "-c:a", "copy"]
         else:
             enc_cmd += ["-an"]
@@ -2258,96 +2483,11 @@ def apply_image_overlays(
         except Exception:
             clip_duration = None
 
-        frame_size = video_width * video_height * 3
-        frame_idx = 0
         try:
-            resample_lanczos = None
-            try:
-                resample_lanczos = _PILImage.Resampling.LANCZOS  # type: ignore[attr-defined]
-            except AttributeError:  # pragma: no cover
-                resample_lanczos = _PILImage.LANCZOS  # type: ignore[attr-defined]
-
-            def _with_alpha(img, alpha_scalar):
-                if alpha_scalar >= 0.999:
-                    return img
-                r_, g_, b_, a_ = img.split()
-                a_scaled = a_.point(lambda v, m=alpha_scalar: int(v * m))
-                return _PILImage.merge("RGBA", (r_, g_, b_, a_scaled))
-
-            def _composite_region(base_rgb, piece, x, y):
-                """불투명 RGB 프레임의 (x, y) 영역에 RGBA piece 를 합성(화면 밖 부분은 잘라냄).
-
-                영역만 RGBA 로 바꿔 합성한 뒤 되돌려 붙인다 — 프레임 전체 RGBA 변환·합성을 피한다.
-                바탕이 불투명이라 합성 결과도 불투명 → RGB 로 되돌려도 손실이 없다.
-                """
-                pw, ph = piece.size
-                x0, y0 = max(0, x), max(0, y)
-                x1, y1 = min(video_width, x + pw), min(video_height, y + ph)
-                if x1 <= x0 or y1 <= y0:
-                    return
-                if (x0, y0, x1, y1) != (x, y, x + pw, y + ph):
-                    piece = piece.crop((x0 - x, y0 - y, x1 - x, y1 - y))
-                box = (x0, y0, x1, y1)
-                region = base_rgb.crop(box).convert("RGBA")
-                region.alpha_composite(piece)
-                base_rgb.paste(region.convert("RGB"), box)
-
-            while True:
-                raw = dec.stdout.read(frame_size)
-                if len(raw) < frame_size:
-                    break
-                t = frame_idx / fps
-                active = [
-                    lyr for lyr in overlay_layers
-                    if t >= lyr[2] and (lyr[3] is None or t <= lyr[3])
-                ]
-                if not active:
-                    # 이 프레임엔 보이는 이미지가 없음 — 디코드 결과를 그대로 넘긴다(합성 생략).
-                    enc.stdin.write(raw)
-                    frame_idx += 1
-                    continue
-                base = _PILImage.frombytes("RGB", (video_width, video_height), raw)
-                for (crop_img, (cx0, cy0), start_sec, end_sec, ov_data) in active:
-                    # 이미지 오버레이 전용 변환 파라미터 (dx/dy 픽셀 오프셋, scale, alpha 배수).
-                    # slide/zoom/pop 등 확장 효과가 있으면 dx/dy/scale 로 반영,
-                    # fade/none 인 경우엔 dx=0/dy=0/scale=1.0 이므로 아래 fast path 로 빠진다.
-                    dx, dy, scale, alpha_scalar = _compute_image_overlay_transform(
-                        ov_data, t,
-                        video_width=video_width,
-                        video_height=video_height,
-                        visual_clip_duration=clip_duration,
-                    )
-                    if alpha_scalar <= 0.0:
-                        continue
-                    # ── Fast path: 애니메이션이 없는 정상 상태(기존 fade/none 경로와 동일) ──
-                    if abs(dx) < 0.5 and abs(dy) < 0.5 and abs(scale - 1.0) < 1e-3:
-                        _composite_region(base, _with_alpha(crop_img, alpha_scalar), cx0, cy0)
-                        continue
-
-                    # ── Slow path: dx/dy 이동 + scale ──
-                    # 기존 의미 유지: "전체 캔버스 레이어를 round(W*scale)×round(H*scale) 로 리사이즈해
-                    # 화면 중앙에 놓고 dx/dy 만큼 민다" 를 잘린 조각(crop) 기준으로 똑같이 계산한다.
-                    piece = crop_img
-                    px, py = cx0, cy0
-                    if abs(scale - 1.0) >= 1e-3:
-                        new_w = max(1, int(round(video_width * scale)))
-                        new_h = max(1, int(round(video_height * scale)))
-                        sx, sy = new_w / video_width, new_h / video_height
-                        cw = max(1, int(round(crop_img.width * sx)))
-                        ch = max(1, int(round(crop_img.height * sy)))
-                        try:
-                            piece = crop_img.resize((cw, ch), resample=resample_lanczos)
-                        except Exception:
-                            piece = crop_img
-                        px = (video_width - new_w) // 2 + int(round(cx0 * sx))
-                        py = (video_height - new_h) // 2 + int(round(cy0 * sy))
-                    if abs(dx) >= 0.5 or abs(dy) >= 0.5:
-                        px += int(round(dx))
-                        py += int(round(dy))
-                    # alpha 배수 적용 (fade 와 slide/zoom/pop 동시 사용 시 대비).
-                    _composite_region(base, _with_alpha(piece, alpha_scalar), px, py)
-                enc.stdin.write(base.tobytes())
-                frame_idx += 1
+            _composite_image_overlay_frames(
+                dec.stdout, enc.stdin, overlay_layers, fps,
+                video_width, video_height, clip_duration,
+            )
         finally:
             dec.stdout.close()
             dec.wait()
@@ -6281,6 +6421,14 @@ def _build_text_drawtext_parts(
 _TEXT_OVERLAY_SINGLE_PASS = True
 # 한 패스에 묶는 PNG 수 상한 — 명령줄 길이·필터 그래프 크기를 안전하게 유지.
 _TEXT_OVERLAY_BATCH = 10
+# #411 1b — 텍스트 PNG 를 `-loop 1`(매 프레임 PNG 재디코드) 대신 1회 디코드 + loop 필터로 반복.
+# False 면 기존 `-loop 1` 입력으로 되돌린다(조각별 폴백 경로는 항상 기존 방식).
+_TEXT_PNG_LOOP_FILTER = True
+# image2 디먹서(`-loop 1` PNG 입력)의 기본 프레임레이트. loop 필터 경로가 같은 프레임 시각을 만들 때 쓴다.
+_IMAGE2_DEFAULT_FPS = 25
+# #411 1b — 한 씬에 이미지·텍스트 오버레이가 둘 다 있으면 디코드 1회·인코드 1회로 합성.
+# False 면 기존 두 단계(이미지 → 텍스트)로 되돌린다.
+_IMAGE_TEXT_SINGLE_PASS = True
 
 
 def apply_text_overlays(
@@ -6300,46 +6448,11 @@ def apply_text_overlays(
     """
     import shutil
 
-    # 카운트다운 오버레이는 `text` 가 비어 있어도 숫자를 그리므로 활성 대상에 포함한다.
-    active_overlays = [
-        ov for ov in overlays
-        if ov.get("text") or int(ov.get("countdown_from", 0) or 0) > 0
-    ]
-    if not active_overlays:
+    classified = _classify_text_overlays(overlays, clip_duration)
+    if classified is None:
         shutil.copy2(src_path, dst_path)
         return True
-
-    # 그라디언트/글로우 여부로 처리 방법 분류
-    simple_overlays = []
-    complex_overlays = []
-    for ov in active_overlays:
-        gradient = ov.get("gradient")
-        glow_radius = int(ov.get("glow_radius", 0))
-        is_countdown = int(ov.get("countdown_from", 0) or 0) > 0
-        # pulse 는 drawtext 의 `fontsize` 를 매 프레임 바뀌는 표현식으로 만드는데,
-        # ffmpeg 8.x 에서 동적 fontsize 표현식이 인코딩 도중 segfault(-11) 를 낸다.
-        # (정적 fontsize 는 정상. sin() 유무와 무관하게 "표현식"이면 크래시.)
-        # PNG 합성 경로는 pulse 를 PNG 자체 scale 로 처리하므로 그쪽으로 보낸다.
-        is_pulse = str(ov.get("loop_animation") or "none").lower() == "pulse"
-        # 텍스트 마스킹 집중선은 글자 알파로 잘라낸 PNG 를 합성해야 하므로 drawtext 로는 불가.
-        is_text_speedlines = str(ov.get("loop_animation") or "none").lower() == "speedlines"
-        needs_complex = (
-            (gradient and gradient.get("stops"))
-            or glow_radius > 0
-            or is_pulse
-            or is_text_speedlines
-        )
-        if not needs_complex:
-            simple_overlays.append(ov)
-            continue
-        if is_countdown:
-            # 카운트다운은 시간대별로 텍스트가 바뀌어 PNG 1장으로 표현할 수 없다.
-            # 숫자/종료 문구마다 텍스트가 고정된 오버레이로 펼쳐 각자 PNG 를 만들면
-            # 그라디언트/글로우가 그대로 적용된다. (이전에는 통째로 drawtext 로 보내
-            # 그라디언트/글로우가 조용히 무시되고 흰색 단색으로 렌더됐다.)
-            complex_overlays.extend(_expand_countdown_overlay(ov, clip_duration))
-        else:
-            complex_overlays.append(ov)
+    simple_overlays, complex_overlays = classified
 
     tmp_dir = tempfile.mkdtemp(prefix="vag_overlay_")
     try:
@@ -6398,240 +6511,24 @@ def apply_text_overlays(
                                 f"  [red]drawtext 재시도도 실패 — 이 씬 자막이 누락됩니다: {r2.stderr[:160]}[/red]"
                             )
 
-        # 텍스트 마스킹 집중선(loop_animation="speedlines")은 시간에 따라 선이 깜빡여야 한다.
-        # 버킷별 PNG 를 만들어 각자의 짧은 enable 구간에 순환 합성하면 화면 전체 집중선과
-        # 같은 "선별 랜덤 페이드" 느낌이 글자 안에서 재현된다.
-        complex_overlays = _expand_text_speedlines_overlays(complex_overlays, clip_duration)
-
         # 2단계: Pillow PNG overlay로 복잡한 텍스트 처리 (#287 fade는 alpha 표현식)
         # 성능 — 예전엔 PNG 1장마다 씬 영상 전체를 디코드·재인코딩했다(텍스트 조각 N개 = 인코딩 N회).
         # 단어별 강조 스타일은 조각이 많아 텍스트 단계가 렌더의 1/3 을 차지했다(실측 281s/825s).
         # 이제 같은 사양을 모아 overlay 체인 한 번(조각 10개 단위)으로 합성한다. 실패하면 기존
         # 조각별 경로로 다시 실행해 결과를 보장한다.
-        complex_specs: list[dict] = []
-        for idx, ov in enumerate(complex_overlays):
-            png_path = _render_overlay_png(
-                ov, video_width, video_height, tmp_dir, idx,
-                phase_bucket=ov.get("_speedlines_bucket"),
-            )
-            if not png_path:
-                continue
-
-            start_sec = float(ov.get("start_sec", 0.0))
-            end_sec_raw = ov.get("end_sec")
-            end_sec = float(end_sec_raw) if end_sec_raw is not None else clip_duration
-            enable = (
-                f"between(t,{start_sec:.3f},{end_sec:.3f})"
-                if end_sec_raw is not None
-                else f"gte(t,{start_sec:.3f})"
-            )
-            # #287 — 복잡 텍스트도 fade 가능: ffmpeg fade 필터로 PNG의 알파를 시간에 따라 변조.
-            # typing/zoom은 PNG 한 장 기반 파이프라인에서 정확히 구현하기 까다로워 fade로 폴백.
-            enter_effect, exit_effect, enter_dur, exit_dur = _get_overlay_effect_config(
-                ov, text_supported=True
-            )
-            if enter_effect in ("typing", "zoom"):
-                enter_effect = "fade"
-            if exit_effect in ("typing", "zoom"):
-                exit_effect = "fade"
-
-            # 종료 시점 결정 (None이면 클립 끝)
-            if end_sec is not None:
-                end_eff = float(end_sec)
-            elif clip_duration is not None and clip_duration > 0:
-                end_eff = float(clip_duration)
-            else:
-                end_eff = 0.0  # 효과 없음
-
-            fade_filters: list[str] = []
-            if enter_effect == "fade" and enter_dur > 0:
-                fade_filters.append(
-                    f"fade=t=in:st={start_sec:.4f}:d={enter_dur:.4f}:alpha=1"
-                )
-            if exit_effect == "fade" and exit_dur > 0 and end_eff > start_sec:
-                exit_start = end_eff - exit_dur
-                fade_filters.append(
-                    f"fade=t=out:st={exit_start:.4f}:d={exit_dur:.4f}:alpha=1"
-                )
-
-            # loop_animation — bounce/shake/wave 는 overlay x/y 시간 표현식, pulse 는 PNG 자체 scale.
-            # mask 입력은 itsoffset 으로 영상 t=start_sec 에 시작하므로, mask 스트림의 PTS=0 가 영상 t=start_sec.
-            # 따라서 mask 필터(scale, fade) 내부 표현식의 t 는 *마스크 기준 상대시간* — start_sec 보정 불필요.
-            # overlay 의 t/W/H 는 *output 기준 시간/해상도* — start_sec 보정 필요.
-            loop_anim = str(ov.get("loop_animation") or "none").lower()
-            loop_amp = float(ov.get("loop_amplitude") or 0.02)
-            loop_period = max(0.1, float(ov.get("loop_period_sec") or 0.8))
-            ov_rel_t = f"(t-{start_sec:.4f})"  # overlay 의 t 는 영상 절대시간
-            two_pi_over_T = f"(2*PI/{loop_period:.4f})"
-            ox_expr = "0"
-            oy_expr = "0"
-            pulse_scale_filter = ""
-            if loop_anim == "bounce":
-                oy_expr = f"-abs(sin({ov_rel_t}*{two_pi_over_T}))*(H*{loop_amp:.4f})"
-            elif loop_anim == "shake":
-                fs_for_shake = int(ov.get("font_size") or 40)
-                ox_expr = f"sin({ov_rel_t}*2*PI*12)*({fs_for_shake}*{loop_amp:.4f})"
-            elif loop_anim == "wave":
-                ox_expr = f"sin({ov_rel_t}*{two_pi_over_T})*(W*{loop_amp:.4f})"
-            elif loop_anim == "pulse":
-                # PNG 자체를 매 프레임 (1 + amp*sin) 배율로 리사이즈.
-                # mask 필터 내부 t 는 PTS 기준이라 시작점이 0 → start_sec 보정 불필요.
-                # scale 결과 크기가 변하므로 overlay x/y 를 (W-w)/2, (H-h)/2 로 두어 화면 중앙을 기준
-                # 으로 균등 확대/축소. PNG 가 캔버스 전체 크기(video_w×video_h)였으므로 1.0 배율에서는
-                # 정확히 가득 차고, 1.0+amp 까지만 키워도 약간 잘림 — amp 는 작게(<=0.1) 권장.
-                # eval=frame 으로 매 프레임 재평가.
-                factor_expr = f"(1+sin(t*{two_pi_over_T})*{loop_amp:.4f})"
-                pulse_scale_filter = f",scale=w='iw*{factor_expr}':h='ih*{factor_expr}':eval=frame"
-                ox_expr = "(W-w)/2"
-                oy_expr = "(H-h)/2"
-            # 관통(pass-through) — PNG 는 캔버스 전체 크기라 PNG 통째로 오프셋을 주면
-            # 글자가 화면 밖에서 들어와 반대편으로 빠져나간다. loop_animation 오프셋 위에 누적.
-            # speedlines 로 조각난 오버레이는 원본 궤적 정보를 _pass_through_* 에 보관한다.
-            _pt_enter = str(
-                ov.get("_pass_through_effect") or ov.get("enter_effect") or ""
-            ).lower()
-            if _pt_enter in _PASS_THROUGH_EFFECTS:
-                _pt_ov = ov
-                if ov.get("_pass_through_effect"):
-                    # 궤적은 조각이 아니라 오버레이 전체 구간 기준으로 계산해야 한다.
-                    _pt_ov = dict(ov)
-                    _pt_ov["start_sec"] = ov.get("_pass_through_start", start_sec)
-                    _pt_ov["end_sec"] = ov.get("_pass_through_end")
-                    _pt_ov["enter_effect"] = _pt_enter
-                    _pt_ov["exit_effect"] = _pt_enter
-                ox_expr, oy_expr = _build_pass_through_exprs(
-                    _pt_ov, ox_expr, oy_expr, clip_duration, _pt_enter
-                )
-                # overlay 필터의 화면 크기 변수는 대문자 W/H (drawtext 의 w/h 와 다름).
-                ox_expr = ox_expr.replace("(w*1.1)", "(W*1.1)")
-                oy_expr = oy_expr.replace("(h*1.1)", "(H*1.1)")
-            overlay_xy = f"x='{ox_expr}':y='{oy_expr}'"
-
-            # 단일 패스용 사양 수집 — 아래 반복 실행(기존 경로)과 완전히 같은 입력·필터 값.
-            _in_dur = (
-                (max(0.1, end_eff - start_sec) if end_eff > start_sec else 1.0)
-                if fade_filters
-                else (max(0.1, end_eff - start_sec) if end_eff > start_sec else (clip_duration or 60.0))
-            )
-            complex_specs.append({
-                "png": png_path,
-                "start": start_sec,
-                "dur": _in_dur,
-                "pre": "format=rgba" + (("," + ",".join(fade_filters)) if fade_filters else "") + pulse_scale_filter,
-                "xy": overlay_xy,
-                "enable": enable,
-            })
+        complex_specs = _build_text_complex_specs(
+            complex_overlays, video_width, video_height, tmp_dir, clip_duration
+        )
+        if complex_specs:
             if _TEXT_OVERLAY_SINGLE_PASS:
-                continue
-
-            complex_dst = str(Path(tmp_dir) / f"complex_{idx:03d}.mp4")
-            if fade_filters:
-                # PNG → format=rgba → fade in/out alpha → overlay.
-                # 단일 PNG 입력은 시간축이 없어 fade가 동작하지 않으므로 -loop 1 -t로 영상 스트림화.
-                # ⚠ PNG 입력을 -itsoffset start_sec 으로 밀어 mask PTS를 영상 t=start_sec 에 맞춘다.
-                # setpts=PTS-STARTPTS 를 쓰면 mask 가 0초부터 시작해 overlay 의 enable=between(t,start,end)
-                # 시점에 mask 스트림은 이미 끝나 있어 텍스트가 안 보이는 회귀가 발생한다.
-                oh_dur = max(0.1, end_eff - start_sec) if end_eff > start_sec else 1.0
-                fc = (
-                    f"[1:v]format=rgba,{','.join(fade_filters)}{pulse_scale_filter}[mask];"
-                    f"[0:v][mask]overlay={overlay_xy}:enable='{enable}':shortest=0[v]"
-                )
-                r = subprocess.run(
-                    [ffmpeg_bin(), "-y",
-                     "-i", current_src,
-                     "-itsoffset", f"{start_sec:.3f}",
-                     "-loop", "1", "-t", f"{oh_dur:.3f}", "-i", png_path,
-                     "-filter_complex", fc,
-                     "-map", "[v]", "-map", "0:a?",
-                     *_video_encoder_args(60),
-                     "-pix_fmt", "yuv420p",
-                     "-c:a", "copy", complex_dst],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                )
-            else:
-                # fade 없음 — PNG 한 장을 시간 무관하게 overlay. itsoffset 으로 PNG 시작 위치도 맞춰
-                # 영상 끝까지 mask 가 살아 있게 한다(-loop 1, -t 없음). 이전엔 PNG 가 단일 프레임이라
-                # PTS=0 이고 overlay 의 enable=between(t,start,end) 시점에 mask 가 만료되어 안 보였다.
-                fc = (
-                    f"[1:v]format=rgba{pulse_scale_filter}[mask];"
-                    f"[0:v][mask]overlay={overlay_xy}:enable='{enable}':shortest=0[v]"
-                )
-                # -t 로 PNG 입력 길이 제한 — pulse 의 scale eval=frame 이 무한 입력에서 끝없이 돌 수 있어
-                # 안전을 위해 명시적 종료 시점을 준다. end_eff 미정이면 영상 끝까지 충분히 늘림.
-                _oh_dur_nofade = max(0.1, end_eff - start_sec) if end_eff > start_sec else (clip_duration or 60.0)
-                r = subprocess.run(
-                    [ffmpeg_bin(), "-y",
-                     "-i", current_src,
-                     "-itsoffset", f"{start_sec:.3f}",
-                     "-loop", "1", "-t", f"{_oh_dur_nofade:.3f}", "-i", png_path,
-                     "-filter_complex", fc,
-                     "-map", "[v]", "-map", "0:a?",
-                     *_video_encoder_args(60),
-                     "-pix_fmt", "yuv420p",
-                     "-c:a", "copy", complex_dst],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                )
-            if r.returncode == 0 and Path(complex_dst).exists():
-                current_src = complex_dst
-            else:
-                console.print(
-                    f"  [yellow]복잡 텍스트 overlay 실패 (건너뜀): {r.stderr[:200]}[/yellow]"
-                )
-
-        if _TEXT_OVERLAY_SINGLE_PASS and complex_specs:
-            _single_src = current_src
-            ok_all = True
-            for b0 in range(0, len(complex_specs), _TEXT_OVERLAY_BATCH):
-                batch = complex_specs[b0:b0 + _TEXT_OVERLAY_BATCH]
-                batch_dst = str(Path(tmp_dir) / f"complex_batch_{b0:03d}.mp4")
-                cmd = [ffmpeg_bin(), "-y", "-i", _single_src]
-                fc_parts: list[str] = []
-                prev = "0:v"
-                for j, sp in enumerate(batch, start=1):
-                    cmd += ["-itsoffset", f"{sp['start']:.3f}", "-loop", "1",
-                            "-t", f"{sp['dur']:.3f}", "-i", sp["png"]]
-                    fc_parts.append(f"[{j}:v]{sp['pre']}[m{j}]")
-                    out = "v" if j == len(batch) else f"o{j}"
-                    fc_parts.append(
-                        f"[{prev}][m{j}]overlay={sp['xy']}:enable='{sp['enable']}':shortest=0[{out}]"
-                    )
-                    prev = out
-                cmd += ["-filter_complex", ";".join(fc_parts),
-                        "-map", "[v]", "-map", "0:a?",
-                        *_video_encoder_args(60),
-                        "-pix_fmt", "yuv420p",
-                        "-c:a", "copy", batch_dst]
-                r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-                if r.returncode == 0 and Path(batch_dst).exists() and Path(batch_dst).stat().st_size > 0:
-                    _single_src = batch_dst
+                batched = _run_text_complex_batches(current_src, complex_specs, tmp_dir, "complex_batch")
+                if batched:
+                    current_src = batched
                 else:
-                    ok_all = False
-                    console.print(
-                        f"  [yellow]텍스트 단일 패스 합성 실패 → 조각별 합성으로 재시도: {r.stderr[-200:]}[/yellow]"
-                    )
-                    break
-            if ok_all:
-                current_src = _single_src
+                    # 폴백 — 기존 조각별 경로(PNG 1장 = 인코딩 1회, `-loop 1` 입력)로 다시 합성.
+                    current_src = _run_text_complex_each(current_src, complex_specs, tmp_dir, "complex_fb")
             else:
-                # 폴백 — 기존 조각별 경로(PNG 1장 = 인코딩 1회)로 다시 합성.
-                for k, sp in enumerate(complex_specs):
-                    fb_dst = str(Path(tmp_dir) / f"complex_fb_{k:03d}.mp4")
-                    fc = (f"[1:v]{sp['pre']}[mask];"
-                          f"[0:v][mask]overlay={sp['xy']}:enable='{sp['enable']}':shortest=0[v]")
-                    r = subprocess.run(
-                        [ffmpeg_bin(), "-y", "-i", current_src,
-                         "-itsoffset", f"{sp['start']:.3f}", "-loop", "1", "-t", f"{sp['dur']:.3f}",
-                         "-i", sp["png"], "-filter_complex", fc,
-                         "-map", "[v]", "-map", "0:a?", *_video_encoder_args(60),
-                         "-pix_fmt", "yuv420p", "-c:a", "copy", fb_dst],
-                        capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    )
-                    if r.returncode == 0 and Path(fb_dst).exists():
-                        current_src = fb_dst
-                    else:
-                        console.print(
-                            f"  [yellow]복잡 텍스트 overlay 실패 (건너뜀): {r.stderr[:200]}[/yellow]"
-                        )
+                current_src = _run_text_complex_each(current_src, complex_specs, tmp_dir, "complex")
 
         shutil.copy2(current_src, dst_path)
         return True
@@ -6642,6 +6539,445 @@ def apply_text_overlays(
     finally:
         import shutil as _sh
         _sh.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _classify_text_overlays(
+    overlays: list[dict],
+    clip_duration: float,
+) -> "tuple[list[dict], list[dict]] | None":
+    """텍스트 오버레이를 (drawtext 단색, PNG 합성 복잡) 으로 나눈다. 그릴 게 없으면 None."""
+    # 카운트다운 오버레이는 `text` 가 비어 있어도 숫자를 그리므로 활성 대상에 포함한다.
+    active_overlays = [
+        ov for ov in overlays
+        if ov.get("text") or int(ov.get("countdown_from", 0) or 0) > 0
+    ]
+    if not active_overlays:
+        return None
+
+    # 그라디언트/글로우 여부로 처리 방법 분류
+    simple_overlays = []
+    complex_overlays = []
+    for ov in active_overlays:
+        gradient = ov.get("gradient")
+        glow_radius = int(ov.get("glow_radius", 0))
+        is_countdown = int(ov.get("countdown_from", 0) or 0) > 0
+        # pulse 는 drawtext 의 `fontsize` 를 매 프레임 바뀌는 표현식으로 만드는데,
+        # ffmpeg 8.x 에서 동적 fontsize 표현식이 인코딩 도중 segfault(-11) 를 낸다.
+        # (정적 fontsize 는 정상. sin() 유무와 무관하게 "표현식"이면 크래시.)
+        # PNG 합성 경로는 pulse 를 PNG 자체 scale 로 처리하므로 그쪽으로 보낸다.
+        is_pulse = str(ov.get("loop_animation") or "none").lower() == "pulse"
+        # 텍스트 마스킹 집중선은 글자 알파로 잘라낸 PNG 를 합성해야 하므로 drawtext 로는 불가.
+        is_text_speedlines = str(ov.get("loop_animation") or "none").lower() == "speedlines"
+        needs_complex = (
+            (gradient and gradient.get("stops"))
+            or glow_radius > 0
+            or is_pulse
+            or is_text_speedlines
+        )
+        if not needs_complex:
+            simple_overlays.append(ov)
+            continue
+        if is_countdown:
+            # 카운트다운은 시간대별로 텍스트가 바뀌어 PNG 1장으로 표현할 수 없다.
+            # 숫자/종료 문구마다 텍스트가 고정된 오버레이로 펼쳐 각자 PNG 를 만들면
+            # 그라디언트/글로우가 그대로 적용된다. (이전에는 통째로 drawtext 로 보내
+            # 그라디언트/글로우가 조용히 무시되고 흰색 단색으로 렌더됐다.)
+            complex_overlays.extend(_expand_countdown_overlay(ov, clip_duration))
+        else:
+            complex_overlays.append(ov)
+    return simple_overlays, complex_overlays
+
+
+def _build_text_complex_specs(
+    complex_overlays: list[dict],
+    video_width: int,
+    video_height: int,
+    tmp_dir: str,
+    clip_duration: float,
+) -> list[dict]:
+    """복잡 텍스트 오버레이마다 PNG 를 그려 tmp_dir 에 두고 합성 사양 목록을 만든다.
+
+    사양 키: png, start, dur(PNG 입력 길이), pre(마스크 필터), xy(overlay 좌표), enable.
+    """
+    # 텍스트 마스킹 집중선(loop_animation="speedlines")은 시간에 따라 선이 깜빡여야 한다.
+    # 버킷별 PNG 를 만들어 각자의 짧은 enable 구간에 순환 합성하면 화면 전체 집중선과
+    # 같은 "선별 랜덤 페이드" 느낌이 글자 안에서 재현된다.
+    complex_overlays = _expand_text_speedlines_overlays(complex_overlays, clip_duration)
+
+    complex_specs: list[dict] = []
+    for idx, ov in enumerate(complex_overlays):
+        png_path = _render_overlay_png(
+            ov, video_width, video_height, tmp_dir, idx,
+            phase_bucket=ov.get("_speedlines_bucket"),
+        )
+        if not png_path:
+            continue
+
+        start_sec = float(ov.get("start_sec", 0.0))
+        end_sec_raw = ov.get("end_sec")
+        end_sec = float(end_sec_raw) if end_sec_raw is not None else clip_duration
+        enable = (
+            f"between(t,{start_sec:.3f},{end_sec:.3f})"
+            if end_sec_raw is not None
+            else f"gte(t,{start_sec:.3f})"
+        )
+        # #287 — 복잡 텍스트도 fade 가능: ffmpeg fade 필터로 PNG의 알파를 시간에 따라 변조.
+        # typing/zoom은 PNG 한 장 기반 파이프라인에서 정확히 구현하기 까다로워 fade로 폴백.
+        enter_effect, exit_effect, enter_dur, exit_dur = _get_overlay_effect_config(
+            ov, text_supported=True
+        )
+        if enter_effect in ("typing", "zoom"):
+            enter_effect = "fade"
+        if exit_effect in ("typing", "zoom"):
+            exit_effect = "fade"
+
+        # 종료 시점 결정 (None이면 클립 끝)
+        if end_sec is not None:
+            end_eff = float(end_sec)
+        elif clip_duration is not None and clip_duration > 0:
+            end_eff = float(clip_duration)
+        else:
+            end_eff = 0.0  # 효과 없음
+
+        fade_filters: list[str] = []
+        if enter_effect == "fade" and enter_dur > 0:
+            fade_filters.append(
+                f"fade=t=in:st={start_sec:.4f}:d={enter_dur:.4f}:alpha=1"
+            )
+        if exit_effect == "fade" and exit_dur > 0 and end_eff > start_sec:
+            exit_start = end_eff - exit_dur
+            fade_filters.append(
+                f"fade=t=out:st={exit_start:.4f}:d={exit_dur:.4f}:alpha=1"
+            )
+
+        # loop_animation — bounce/shake/wave 는 overlay x/y 시간 표현식, pulse 는 PNG 자체 scale.
+        # mask 스트림의 PTS 는 영상 t=start_sec 에서 시작한다(기존 -itsoffset, 1b 이후 setpts 오프셋).
+        # 따라서 mask 필터(fade st=…, scale) 의 t 도 영상 절대시간이다.
+        # overlay 의 t/W/H 는 *output 기준 시간/해상도* — start_sec 보정 필요.
+        loop_anim = str(ov.get("loop_animation") or "none").lower()
+        loop_amp = float(ov.get("loop_amplitude") or 0.02)
+        loop_period = max(0.1, float(ov.get("loop_period_sec") or 0.8))
+        ov_rel_t = f"(t-{start_sec:.4f})"  # overlay 의 t 는 영상 절대시간
+        two_pi_over_T = f"(2*PI/{loop_period:.4f})"
+        ox_expr = "0"
+        oy_expr = "0"
+        pulse_scale_filter = ""
+        if loop_anim == "bounce":
+            oy_expr = f"-abs(sin({ov_rel_t}*{two_pi_over_T}))*(H*{loop_amp:.4f})"
+        elif loop_anim == "shake":
+            fs_for_shake = int(ov.get("font_size") or 40)
+            ox_expr = f"sin({ov_rel_t}*2*PI*12)*({fs_for_shake}*{loop_amp:.4f})"
+        elif loop_anim == "wave":
+            ox_expr = f"sin({ov_rel_t}*{two_pi_over_T})*(W*{loop_amp:.4f})"
+        elif loop_anim == "pulse":
+            # PNG 자체를 매 프레임 (1 + amp*sin) 배율로 리사이즈.
+            # scale 결과 크기가 변하므로 overlay x/y 를 (W-w)/2, (H-h)/2 로 두어 화면 중앙을 기준
+            # 으로 균등 확대/축소. PNG 가 캔버스 전체 크기(video_w×video_h)였으므로 1.0 배율에서는
+            # 정확히 가득 차고, 1.0+amp 까지만 키워도 약간 잘림 — amp 는 작게(<=0.1) 권장.
+            # eval=frame 으로 매 프레임 재평가.
+            factor_expr = f"(1+sin(t*{two_pi_over_T})*{loop_amp:.4f})"
+            pulse_scale_filter = f",scale=w='iw*{factor_expr}':h='ih*{factor_expr}':eval=frame"
+            ox_expr = "(W-w)/2"
+            oy_expr = "(H-h)/2"
+        # 관통(pass-through) — PNG 는 캔버스 전체 크기라 PNG 통째로 오프셋을 주면
+        # 글자가 화면 밖에서 들어와 반대편으로 빠져나간다. loop_animation 오프셋 위에 누적.
+        # speedlines 로 조각난 오버레이는 원본 궤적 정보를 _pass_through_* 에 보관한다.
+        _pt_enter = str(
+            ov.get("_pass_through_effect") or ov.get("enter_effect") or ""
+        ).lower()
+        if _pt_enter in _PASS_THROUGH_EFFECTS:
+            _pt_ov = ov
+            if ov.get("_pass_through_effect"):
+                # 궤적은 조각이 아니라 오버레이 전체 구간 기준으로 계산해야 한다.
+                _pt_ov = dict(ov)
+                _pt_ov["start_sec"] = ov.get("_pass_through_start", start_sec)
+                _pt_ov["end_sec"] = ov.get("_pass_through_end")
+                _pt_ov["enter_effect"] = _pt_enter
+                _pt_ov["exit_effect"] = _pt_enter
+            ox_expr, oy_expr = _build_pass_through_exprs(
+                _pt_ov, ox_expr, oy_expr, clip_duration, _pt_enter
+            )
+            # overlay 필터의 화면 크기 변수는 대문자 W/H (drawtext 의 w/h 와 다름).
+            ox_expr = ox_expr.replace("(w*1.1)", "(W*1.1)")
+            oy_expr = oy_expr.replace("(h*1.1)", "(H*1.1)")
+        overlay_xy = f"x='{ox_expr}':y='{oy_expr}'"
+
+        # PNG 입력 길이 — fade 가 있으면 구간 길이(미정이면 1초), 없으면 구간 길이(미정이면 클립 끝까지).
+        # pulse 의 scale eval=frame 이 무한 입력에서 끝없이 돌지 않도록 항상 명시적 길이를 준다.
+        _in_dur = (
+            (max(0.1, end_eff - start_sec) if end_eff > start_sec else 1.0)
+            if fade_filters
+            else (max(0.1, end_eff - start_sec) if end_eff > start_sec else (clip_duration or 60.0))
+        )
+        complex_specs.append({
+            "png": png_path,
+            "start": start_sec,
+            "dur": _in_dur,
+            "pre": "format=rgba" + (("," + ",".join(fade_filters)) if fade_filters else "") + pulse_scale_filter,
+            "xy": overlay_xy,
+            "enable": enable,
+        })
+    return complex_specs
+
+
+def _text_png_mask_input(sp: dict, legacy: bool = False) -> tuple[list[str], str]:
+    """텍스트 PNG 마스크 입력 인자와, 마스크 필터 앞에 붙일 접두 필터를 돌려준다.
+
+    legacy=True(또는 _TEXT_PNG_LOOP_FILTER=False) — 기존 방식:
+        ``-itsoffset S -loop 1 -t D -i png`` (image2 가 PNG 를 매 프레임 다시 읽어 디코드).
+    기본(#411 1b) — PNG 를 1회만 디코드하고 ``loop`` 필터로 같은 프레임을 반복한다.
+        기존 입력과 같은 프레임 시각을 만들도록 맞춘다:
+        - image2 의 기본 프레임레이트 25 → ``settb=1/25`` + ``setpts=N+off``
+        - itsoffset 은 스트림 시간축(1/25)으로 반올림돼 더해진다 → off = round(S*25)
+        - 입력 ``-t D`` 는 첫 프레임 기준 길이 → ``trim=duration=D``
+        따라서 fade(st=…)·pulse scale(eval=frame) 의 t 와 overlay enable 시점이 기존과 같다.
+    """
+    start_s = f"{sp['start']:.3f}"
+    dur_s = f"{sp['dur']:.3f}"
+    if legacy or not _TEXT_PNG_LOOP_FILTER:
+        return ["-itsoffset", start_s, "-loop", "1", "-t", dur_s, "-i", sp["png"]], ""
+    off = int(math.floor(float(start_s) * _IMAGE2_DEFAULT_FPS + 0.5))
+    prefix = (
+        f"loop=loop=-1:size=1,settb=1/{_IMAGE2_DEFAULT_FPS},"
+        f"setpts=N+{off},trim=duration={dur_s},"
+    )
+    return ["-i", sp["png"]], prefix
+
+
+def _text_overlay_chain(
+    specs: list[dict],
+    first_input_idx: int,
+    src_label: str,
+    out_label: str,
+    legacy: bool = False,
+) -> tuple[list[str], list[str]]:
+    """복잡 텍스트 사양들을 overlay 체인으로 만든다. 반환: (추가 입력 인자, filter_complex 조각)."""
+    inputs: list[str] = []
+    parts: list[str] = []
+    prev = src_label
+    for j, sp in enumerate(specs):
+        in_idx = first_input_idx + j
+        args, prefix = _text_png_mask_input(sp, legacy=legacy)
+        inputs += args
+        parts.append(f"[{in_idx}:v]{prefix}{sp['pre']}[m{in_idx}]")
+        out = out_label if j == len(specs) - 1 else f"o{in_idx}"
+        parts.append(
+            f"[{prev}][m{in_idx}]overlay={sp['xy']}:enable='{sp['enable']}':shortest=0[{out}]"
+        )
+        prev = out
+    return inputs, parts
+
+
+def _run_text_complex_batches(
+    src: str, specs: list[dict], tmp_dir: str, tag: str,
+) -> "str | None":
+    """사양을 _TEXT_OVERLAY_BATCH 개씩 묶어 한 패스씩 합성한다. 성공 시 결과 경로, 실패 시 None."""
+    cur = src
+    for b0 in range(0, len(specs), _TEXT_OVERLAY_BATCH):
+        batch = specs[b0:b0 + _TEXT_OVERLAY_BATCH]
+        batch_dst = str(Path(tmp_dir) / f"{tag}_{b0:03d}.mp4")
+        ins, fc_parts = _text_overlay_chain(batch, 1, "0:v", "v")
+        cmd = [ffmpeg_bin(), "-y", "-i", cur, *ins,
+               "-filter_complex", ";".join(fc_parts),
+               "-map", "[v]", "-map", "0:a?",
+               *_video_encoder_args(60),
+               "-pix_fmt", "yuv420p",
+               "-c:a", "copy", batch_dst]
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode == 0 and Path(batch_dst).exists() and Path(batch_dst).stat().st_size > 0:
+            cur = batch_dst
+        else:
+            console.print(
+                f"  [yellow]텍스트 단일 패스 합성 실패 → 조각별 합성으로 재시도: {r.stderr[-200:]}[/yellow]"
+            )
+            return None
+    return cur
+
+
+def _run_text_complex_each(
+    src: str, specs: list[dict], tmp_dir: str, tag: str,
+) -> str:
+    """기존 조각별 경로 — PNG 1장 = 인코딩 1회, `-loop 1` 입력. 실패한 조각은 건너뛴다."""
+    cur = src
+    for k, sp in enumerate(specs):
+        dst = str(Path(tmp_dir) / f"{tag}_{k:03d}.mp4")
+        ins, fc_parts = _text_overlay_chain([sp], 1, "0:v", "v", legacy=True)
+        r = subprocess.run(
+            [ffmpeg_bin(), "-y", "-i", cur, *ins,
+             "-filter_complex", ";".join(fc_parts),
+             "-map", "[v]", "-map", "0:a?", *_video_encoder_args(60),
+             "-pix_fmt", "yuv420p", "-c:a", "copy", dst],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if r.returncode == 0 and Path(dst).exists():
+            cur = dst
+        else:
+            console.print(
+                f"  [yellow]복잡 텍스트 overlay 실패 (건너뜀): {r.stderr[:200]}[/yellow]"
+            )
+    return cur
+
+
+def apply_image_text_overlays(
+    src_path: str,
+    dst_path: str,
+    image_overlays: list[dict],
+    text_overlays: list[dict],
+    video_width: int,
+    video_height: int,
+    clip_duration: float,
+    stats: "dict | None" = None,
+) -> bool:
+    """#411 1b — 이미지 오버레이 + 텍스트 오버레이를 인코딩 1회로 합성한다.
+
+    디코드(rgb24) → PIL 이미지 합성(apply_image_overlays 와 같은 루프) → 파이프 rawvideo →
+    텍스트 필터 그래프(drawtext + PNG overlay 체인) → 인코드 1회. 중간 mp4 가 없다.
+
+    True  — dst_path 에 결과 저장.
+    False — 아무것도 쓰지 않음. 호출 측이 기존 두 단계(apply_image_overlays →
+            apply_text_overlays)로 처리해야 한다(조건 불충족·실패 모두).
+
+    stats 를 넘기면 "text_sec"(텍스트 준비·추가 배치 시간)를 채운다 — 단계별 timing 분배용.
+
+    기존 두 단계와 같게 유지하는 것:
+    - 이미지 합성 캔버스는 _resolve_overlay_canvas 로 보정한 실제 크기, 텍스트 PNG 는 넘겨받은 크기.
+    - 파이프 프레임은 그래프 맨 앞에서 format=yuv420p 로 바꾼다 — 기존 텍스트 단계가 yuv420p 로
+      디코드된 영상 위에 drawtext/overlay 하던 것과 같은 픽셀 포맷에서 그린다.
+    - 오디오: 기존 이미지 단계처럼 `-c:a copy` 로 뽑은 aac 를 그대로 복사(없으면 -an).
+    - fps = 원본 r_frame_rate, 출력 -pix_fmt yuv420p, 인코더 _video_encoder_args(60).
+    - 복잡 텍스트가 _TEXT_OVERLAY_BATCH 개를 넘으면 첫 묶음만 파이프 패스에 넣고 나머지는
+      기존 배치 경로(실패 시 조각별 폴백)로 이어 붙인다.
+    """
+    import shutil
+    import time as _time_mod
+
+    if not image_overlays or not text_overlays:
+        return False
+    classified = _classify_text_overlays(text_overlays, clip_duration)
+    if classified is None:
+        return False
+    simple_overlays, complex_overlays = classified
+
+    img_w, img_h = _resolve_overlay_canvas(src_path, video_width, video_height, "이미지 오버레이")
+    tmp_dir = tempfile.mkdtemp(prefix="vag_image_text_")
+    text_sec = 0.0
+    try:
+        from PIL import Image as _PILImage  # noqa: F401
+
+        overlay_layers = _prepare_image_overlay_layers(image_overlays, img_w, img_h)
+        if not overlay_layers:
+            return False  # 그릴 이미지 없음 — 기존 경로(복사 + 텍스트 단계)로
+
+        _t_text = _time_mod.perf_counter()
+        vf_parts: list[str] = []
+        for ov in simple_overlays:
+            vf_parts.extend(_build_text_drawtext_parts(ov, clip_duration, video_height))
+        complex_specs = _build_text_complex_specs(
+            complex_overlays, video_width, video_height, tmp_dir, clip_duration
+        )
+        text_sec += _time_mod.perf_counter() - _t_text
+        if not vf_parts and not complex_specs:
+            return False
+
+        first_specs = complex_specs[:_TEXT_OVERLAY_BATCH]
+        rest_specs = complex_specs[_TEXT_OVERLAY_BATCH:]
+
+        fc_parts: list[str] = []
+        cur = "base"
+        fc_parts.append("[0:v]format=yuv420p[base]")
+        if vf_parts:
+            dt_out = "dt" if first_specs else "v"
+            fc_parts.append(f"[{cur}]{','.join(vf_parts)}[{dt_out}]")
+            cur = dt_out
+        extra_inputs: list[str] = []
+        if first_specs:
+            ins, chain = _text_overlay_chain(first_specs, 1, cur, "v")
+            extra_inputs += ins
+            fc_parts += chain
+
+        fps = _probe_video_fps(src_path)
+        audio_tmp = _extract_overlay_audio(src_path, tmp_dir)
+        try:
+            img_clip_duration = get_duration(src_path)
+        except Exception:
+            img_clip_duration = None
+
+        piped_out = str(Path(tmp_dir) / "image_text.mp4")
+        enc_cmd = [
+            ffmpeg_bin(), "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{img_w}x{img_h}",
+            "-r", str(fps),
+            "-i", "pipe:0",
+            *extra_inputs,
+        ]
+        if audio_tmp:
+            enc_cmd += ["-i", audio_tmp]
+        enc_cmd += ["-filter_complex", ";".join(fc_parts), "-map", "[v]"]
+        if audio_tmp:
+            enc_cmd += ["-map", f"{1 + len(first_specs)}:a", "-c:a", "copy"]
+        else:
+            enc_cmd += ["-an"]
+        enc_cmd += [*_video_encoder_args(60), "-pix_fmt", "yuv420p", piped_out]
+
+        err_log = str(Path(tmp_dir) / "enc_stderr.log")
+        dec = subprocess.Popen(
+            [ffmpeg_bin(), "-i", src_path,
+             "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        # stderr 를 PIPE 로 받으면 진행 로그가 버퍼를 채워 교착될 수 있어 파일로 받는다.
+        with open(err_log, "wb") as err_f:
+            enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=err_f)
+            try:
+                _composite_image_overlay_frames(
+                    dec.stdout, enc.stdin, overlay_layers, fps,
+                    img_w, img_h, img_clip_duration,
+                )
+            finally:
+                dec.stdout.close()
+                dec.wait()
+                try:
+                    enc.stdin.close()
+                except OSError:
+                    pass
+                enc.wait()
+
+        if not (enc.returncode == 0 and Path(piped_out).exists()
+                and Path(piped_out).stat().st_size > 0):
+            try:
+                err_tail = Path(err_log).read_text(encoding="utf-8", errors="replace")[-200:]
+            except OSError:
+                err_tail = ""
+            console.print(
+                f"  [yellow]이미지+텍스트 한 번 합성 실패 → 두 단계로 다시 합성: {err_tail}[/yellow]"
+            )
+            return False
+
+        current = piped_out
+        if rest_specs:
+            _t_rest = _time_mod.perf_counter()
+            batched = _run_text_complex_batches(current, rest_specs, tmp_dir, "image_text_rest")
+            if batched:
+                current = batched
+            else:
+                current = _run_text_complex_each(current, rest_specs, tmp_dir, "image_text_rest_fb")
+            text_sec += _time_mod.perf_counter() - _t_rest
+
+        shutil.copy2(current, dst_path)
+        return True
+
+    except Exception as e:
+        console.print(f"  [yellow]이미지+텍스트 한 번 합성 실패 → 두 단계로 다시 합성: {e}[/yellow]")
+        try:
+            Path(dst_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    finally:
+        if stats is not None:
+            stats["text_sec"] = text_sec
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 console = Console()
@@ -7096,7 +7432,7 @@ def _concat_with_dissolve_boundary(
         workers = _xfade_parallel_workers(max(1, n_pieces))
         if workers > 1:
             with ThreadPoolExecutor(max_workers=workers) as ex:
-                results = list(ex.map(_run, jobs))
+                results = list(ex.map(_ctx_bound(_run), jobs))
         else:
             results = [_run(j) for j in jobs]
         if any(res is None for res in results):
@@ -7240,7 +7576,7 @@ def _concat_with_dissolve(clip_paths: list[str], dst: str, dissolve_sec: float) 
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=_workers) as _ex:
                 _oks = list(_ex.map(
-                    lambda a: _xfade_chunk(a[0], a[1], effective_dissolve),
+                    _ctx_bound(lambda a: _xfade_chunk(a[0], a[1], effective_dissolve)),
                     zip(chunks, tmp_files),
                 ))
         else:
@@ -7575,7 +7911,8 @@ RENDER_CLIP_CACHE_DIR = "cache"
 RENDER_CLIP_CACHE_STAGE = "render-clip"
 # 클립 생성 파이프라인(cut_clip 인코더 설정, 배속 단계 인자)이 바뀌면 올려서 옛 캐시를 무효화한다.
 # v2 (#416 1안): cut_clip 에 디졸브 경계용 강제 키프레임(-force_key_frames) 추가.
-RENDER_CLIP_CACHE_VERSION = 2
+# v3 (#411 1a): 배속 단계를 cut_clip 인코딩에 합침 + 배속 결과 fps=30 고정.
+RENDER_CLIP_CACHE_VERSION = 3
 _RENDER_CLIP_CACHE: dict[object, str] = {}
 
 
@@ -7593,6 +7930,7 @@ def _render_clip_cache_key(
     import os as _os
     try:
         from .render_spec import preview_stages as _stages
+        from .utils.ffmpeg_utils import CUT_CLIP_VIDEO_ARGS as _CUT_CLIP_VIDEO_ARGS
         src = str(cut_kwargs["src"])
         st = Path(src).stat()
         payload = {
@@ -7622,8 +7960,11 @@ def _render_clip_cache_key(
                 "accel": round(float(ramp_accel), 6),
                 "base": round(float(ramp_base), 6),
             } if apply_speed else None),
-            # cut_clip 은 libx264 고정, 배속 단계는 _video_encoder_args(50) — 인코더가 바뀌면 미스.
-            "enc": _video_encoder_args(50) if apply_speed else None,
+            # #411 1a — 배속은 cut_clip 과 한 번에 인코딩(CUT_CLIP_VIDEO_ARGS + yuv420p),
+            # 배속 결과는 fps=30 고정. 두 단계 폴백 결과는 캐시에 저장하지 않는다.
+            "speed_pipeline": ({"merged": True, "fps": 30, "pix_fmt": "yuv420p"}
+                               if apply_speed else None),
+            "enc": (list(_CUT_CLIP_VIDEO_ARGS) if apply_speed else None),
         }
         return _stages.stage_hash(RENDER_CLIP_CACHE_STAGE, payload)
     except Exception:
@@ -7688,13 +8029,25 @@ def _timing_report() -> None:
 def run(
     force: bool = False,
     progress_cb: Optional[Callable[[int, int, Optional[int]], None]] = None,
+    progress_frac_cb: Optional[Callable[..., None]] = None,
 ) -> list:
     """클립 편집 실행. SceneTimestamp 배열 반환.
 
     progress_cb: 씬 편집 진행 콜백. 지정 시 각 씬 처리 시작 시점에
       ``progress_cb(done, total, scene_id)`` 로 호출된다(done=완료 씬 수).
       기본 None — None 이면 기존 동작과 100% 동일(콜백 호출 없음).
+    progress_frac_cb: (#430) 단계 전체 진행 콜백 ``progress_frac_cb(frac, message)``.
+      frac 은 0~1 단조 증가. 구간: 씬 자르기 0~0.65, 씬 후처리(필터·모션·오버레이) 0.65~0.9,
+      클립 연결 0.9~0.98, 타임라인·자막 0.98~1.0. 콜백 예외는 무시된다.
     """
+    def _pf(frac: float, msg: str) -> None:
+        if progress_frac_cb is None:
+            return
+        try:
+            progress_frac_cb(frac, msg)
+        except Exception:
+            pass
+
     sel_data = load_json("cache/clip_selection.json")
     if not sel_data:
         raise RuntimeError("cache/clip_selection.json 이 없어요. Phase 3을 먼저 실행해주세요.")
@@ -7837,6 +8190,8 @@ def run(
                     progress_cb(i, len(selections), scene_id)
                 except Exception:
                     pass
+            _pf(0.65 * i / max(1, len(selections)),
+                f"영상 편집 중: 씬 {scene_id} ({i}/{len(selections)})")
 
             dst = str(Path(CLIPS_DIR) / f"scene_{scene_id:03d}.mp4")
             # sound_effect가 있는 씬은 사운드 파일 길이 + offset_sec 기반 duration 사용
@@ -8193,13 +8548,66 @@ def run(
                 )
                 _clip_cache_hit = _render_clip_cache_fetch(scene_id, _clip_cache_key, dst)
                 _RENDER_CLIP_CACHE[scene_id] = "hit" if _clip_cache_hit else ("miss" if _clip_cache_key else "off")
-                if not _clip_cache_hit:
+
+                # #411 1a — 배속 단계를 cut_clip 인코딩 한 번에 합친다(자르기·화면 맞춤·배속·fps=30).
+                # 배속 결과를 30fps 로 줄여 고배속 씬이 이후 단계에 배속 배수만큼의 프레임을
+                # 넘기지 않게 한다. 출력 길이(초)는 setpts 가 정하므로 그대로다.
+                # skip_footage_speed=True 분기(cut_clip 이 최종 길이 확정)는 _apply_speed_step=False
+                # 라 이 경로를 타지 않는다.
+                _speed_merged_ok = False
+                if _apply_speed_step and not _clip_cache_hit:
+                    # 배속 직전 길이 = cut_clip 이 target_duration 까지 반영한 길이(오디오
+                    # _extract_src_audio 의 ramp x 축과 같은 기준).
+                    _cut_L = max(0.1, float(_cut_kwargs["end"]) - float(_cut_kwargs["start"]))
+                    _cut_tgt = _cut_kwargs.get("target_duration")
+                    if _cut_tgt is not None and float(_cut_tgt) > 0:
+                        _cut_L = float(_cut_tgt)
+                    if _speed_ramp:
+                        from .utils.speed_ramp import ramp_setpts_expr, ramp_audio_filter
+                        _down_m = _spd_mode == "ramp_down"
+                        _m_vf = ramp_setpts_expr(_cut_L, footage_speed, _spd_hold, _spd_accel, down=_down_m, base=_spd_base)
+                        _m_af = ramp_audio_filter(_cut_L, footage_speed, _spd_hold, _spd_accel, down=_down_m, base=_spd_base)
+                        _m_out = _speed_out_dur(_cut_L, _spd_mode, footage_speed, _spd_hold, _spd_accel, base=_spd_base)
+                    else:
+                        _m_vf = f"setpts={1.0 / footage_speed:.6f}*PTS"
+                        if 0.5 <= footage_speed <= 2.0:
+                            _m_af = f"atempo={footage_speed:.6f}"
+                        elif footage_speed > 2.0:
+                            _m_af = f"atempo=2.0,atempo={footage_speed / 2.0:.6f}"
+                        else:
+                            _m_af = f"atempo=0.5,atempo={footage_speed / 0.5:.6f}"
+                        _m_out = _cut_L / footage_speed
+                    try:
+                        cut_clip(
+                            **_cut_kwargs,
+                            extra_vf=_m_vf,
+                            extra_af=_m_af,
+                            extra_out_duration=_m_out,
+                            pix_fmt="yuv420p",
+                        )
+                        _speed_merged_ok = Path(dst).exists() and Path(dst).stat().st_size > 0
+                    except Exception as _merge_exc:
+                        console.print(
+                            f"  [yellow]씬 {scene_id}: 자르기+배속 합친 인코딩 실패 — "
+                            f"두 단계로 재시도 ({str(_merge_exc)[-200:]})[/yellow]"
+                        )
+                    if _speed_merged_ok:
+                        console.print(
+                            f"  [dim]씬 {scene_id}: footage_speed={footage_speed:.2f}x"
+                            f"{' 가속(ramp)' if _speed_ramp else ''} 적용 (자르기와 한 번에)[/dim]"
+                        )
+                    else:
+                        # 두 단계 폴백 결과는 합친 인코딩과 인코더가 달라 캐시에 남기지 않는다.
+                        _clip_cache_key = None
+
+                if not _clip_cache_hit and not _speed_merged_ok:
                     cut_clip(**_cut_kwargs)
 
-                # footage_speed 적용: 1.0이 아닌 경우 setpts로 재생 속도 조절.
+                # footage_speed 적용(폴백 전용): 합친 인코딩이 실패했을 때만 setpts 로 따로 조절.
                 # skip_footage_speed=True인 분기(영상 늘림 target_dur=min_dur / 오디오 유지)는
                 # cut_clip에서 이미 최종 길이를 확정했으므로 setpts를 또 적용하면 길이가 깨진다.
-                if _apply_speed_step and not _clip_cache_hit and Path(dst).exists() and Path(dst).stat().st_size > 0:
+                if (_apply_speed_step and not _clip_cache_hit and not _speed_merged_ok
+                        and Path(dst).exists() and Path(dst).stat().st_size > 0):
                     _speed_dst = dst + ".speed.mp4"
                     _pts_factor = 1.0 / footage_speed
                     _vf_speed = f"setpts={_pts_factor:.6f}*PTS"
@@ -8216,6 +8624,8 @@ def run(
                         _down = _spd_mode == "ramp_down"
                         _vf_speed = ramp_setpts_expr(_ramp_L, footage_speed, _spd_hold, _spd_accel, down=_down, base=_spd_base)
                         _af_speed = ramp_audio_filter(_ramp_L, footage_speed, _spd_hold, _spd_accel, down=_down, base=_spd_base)
+                    # #411 1a — 배속 결과를 30fps 로 고정(출력 길이는 setpts 가 정하므로 불변).
+                    _vf_speed = f"{_vf_speed},fps=30"
                     # dst에 오디오 트랙이 있는지 확인 (cut_clip이 mute=True로 호출되어 보통 없음.
                     # 그래도 안전하게 검사하여 있으면 atempo로 같이 늘리고, 없으면 -an 유지).
                     _pa_clip_speed = subprocess.run(
@@ -8689,6 +9099,7 @@ def run(
                 progress_cb(len(selections), len(selections), None)
             except Exception:
                 pass
+        _pf(0.65, f"씬 자르기 완료 ({len(selections)}/{len(selections)})")
 
     # 클립이 만들어지지 않은 씬이 하나라도 있으면 여기서 중단한다.
     # 아래 후처리(필터·모션·오버레이·타임라인)는 selections 와 clip_paths 를 zip 으로 순서대로
@@ -8701,6 +9112,18 @@ def run(
             f"씬 {', '.join(str(s) for s in _missing) or '?'} 의 클립을 만들지 못해 렌더를 중단합니다. "
             f"위 로그의 해당 씬 오류를 확인하세요. (클립 {len(clip_paths)}개 / 씬 {len(selections)}개)"
         )
+
+    # #430 — 씬 후처리 진행: 아래 8개 패스에서 실제 처리할 (씬, 종류) 작업 수를 미리 세어
+    # 작업 1건 끝날 때마다 0.65~0.9 구간을 채운다.
+    _post_keys = ("filters", "motions", "mosaic_overlays", "image_overlays",
+                  "text_overlays", "shape_overlays", "graphic_overlays", "speed_lines")
+    _post_total = sum(1 for _s in selections for _k in _post_keys if _s.get(_k))
+    _post_done = [0]
+
+    def _post_tick(sid, label: str) -> None:
+        _post_done[0] += 1
+        _pf(0.65 + 0.25 * _post_done[0] / max(1, _post_total),
+            f"씬 후처리 중: 씬 {sid} {label} ({_post_done[0]}/{_post_total})")
 
     # 씬 필터 후처리 (#206): 씬별 filters가 있으면 ffmpeg vf chain으로 색감/무드 필터 적용
     # 적용 순서상 텍스트/도형/그래픽 오버레이 *이전*에 적용해야 함 (전체 색감 위에 오버레이가 얹힘)
@@ -8715,6 +9138,7 @@ def run(
             clip_path, flt_dst, filters, output_width, output_height
         )
         _timing_add("2_필터", scene_id, _time_t.perf_counter() - _t0)
+        _post_tick(scene_id, "필터")
         if success and Path(flt_dst).exists():
             import shutil as _flt_sh
             _flt_sh.move(flt_dst, clip_path)
@@ -8734,6 +9158,7 @@ def run(
             clip_path, mo_dst, motions, output_width, output_height
         )
         _timing_add("3_모션(줌·흔들림)", scene_id, _time_t.perf_counter() - _t0)
+        _post_tick(scene_id, "모션")
         if success and Path(mo_dst).exists():
             import shutil as _mo_sh
             _mo_sh.move(mo_dst, clip_path)
@@ -8753,6 +9178,7 @@ def run(
             clip_path, mo_dst, mosaic_overlays, output_width, output_height
         )
         _timing_add("4_모자이크", scene_id, _time_t.perf_counter() - _t0)
+        _post_tick(scene_id, "모자이크")
         if success and Path(mo_dst).exists():
             import shutil as _mos_sh
             _mos_sh.move(mo_dst, clip_path)
@@ -8762,17 +9188,44 @@ def run(
     # 적용 순서: mosaic 다음, text/shape/graphic overlay *이전*. 이미지 오버레이는 다른 텍스트/도형/
     # 그래픽 오버레이보다 *아래*에 깔리므로, 썸네일 위에 자막 텍스트나 도형 장식을 자연스럽게 얹을 수 있다.
     # 각 overlay dict에는 호출 측(_build_sel)이 `_image_path` 절대 경로를 주입해야 한다.
+    # #411 1b — 이미지·텍스트 오버레이가 둘 다 있는 씬은 여기서 한 번에 합성(인코딩 1회)하고
+    # 아래 텍스트 패스에서 건너뛴다. timing·진행률은 두 단계 몫을 각각 기록한다.
+    _image_text_done: set[int] = set()
     for i, (sel, clip_path) in enumerate(zip(selections, clip_paths)):
         scene_id = sel["scene_id"]
         image_overlays = sel.get("image_overlays", [])
         if not image_overlays:
             continue
-        im_dst = clip_path.replace(".mp4", "_im.mp4")
         _t0 = _time_t.perf_counter()
+        text_overlays = sel.get("text_overlays", [])
+        if text_overlays and _IMAGE_TEXT_SINGLE_PASS:
+            it_dst = clip_path.replace(".mp4", "_imov.mp4")
+            it_duration = get_duration(clip_path)
+            _it_stats: dict = {}
+            it_ok = apply_image_text_overlays(
+                clip_path, it_dst, image_overlays, text_overlays,
+                output_width, output_height, it_duration, stats=_it_stats,
+            )
+            if it_ok and Path(it_dst).exists():
+                _it_total = _time_t.perf_counter() - _t0
+                _it_text = min(_it_total, float(_it_stats.get("text_sec", 0.0)))
+                _timing_add("5_이미지오버레이", scene_id, _it_total - _it_text)
+                _post_tick(scene_id, "이미지 오버레이")
+                _timing_add("6_텍스트오버레이", scene_id, _it_text)
+                _post_tick(scene_id, "텍스트 오버레이")
+                import shutil as _it_sh
+                _it_sh.move(it_dst, clip_path)
+                _image_text_done.add(i)
+                console.print(f"  [dim]씬 {scene_id}: 이미지 오버레이 {len(image_overlays)}개 적용[/dim]")
+                console.print(f"  [dim]씬 {scene_id}: 텍스트 오버레이 {len(text_overlays)}개 적용[/dim]")
+                continue
+            # 실패 — 아래 기존 두 단계로. 실패한 시도 시간은 이미지 단계 timing 에 포함된다.
+        im_dst = clip_path.replace(".mp4", "_im.mp4")
         success = apply_image_overlays(
             clip_path, im_dst, image_overlays, output_width, output_height
         )
         _timing_add("5_이미지오버레이", scene_id, _time_t.perf_counter() - _t0)
+        _post_tick(scene_id, "이미지 오버레이")
         if success and Path(im_dst).exists():
             import shutil as _im_sh
             _im_sh.move(im_dst, clip_path)
@@ -8784,6 +9237,8 @@ def run(
         text_overlays = sel.get("text_overlays", [])
         if not text_overlays:
             continue
+        if i in _image_text_done:
+            continue  # #411 1b — 이미지 패스에서 함께 합성됨(timing·진행률도 기록됨)
         ov_dst = clip_path.replace(".mp4", "_ov.mp4")
         clip_duration = get_duration(clip_path)
         _t0 = _time_t.perf_counter()
@@ -8791,6 +9246,7 @@ def run(
             clip_path, ov_dst, text_overlays, output_width, output_height, clip_duration
         )
         _timing_add("6_텍스트오버레이", scene_id, _time_t.perf_counter() - _t0)
+        _post_tick(scene_id, "텍스트 오버레이")
         if success and Path(ov_dst).exists():
             import shutil as _ov_sh
             _ov_sh.move(ov_dst, clip_path)
@@ -8808,6 +9264,7 @@ def run(
             clip_path, sh_dst, shape_overlays, output_width, output_height
         )
         _timing_add("7_도형오버레이", scene_id, _time_t.perf_counter() - _t0)
+        _post_tick(scene_id, "도형 오버레이")
         if success and Path(sh_dst).exists():
             import shutil as _sh_ov
             _sh_ov.move(sh_dst, clip_path)
@@ -8825,6 +9282,7 @@ def run(
             clip_path, gr_dst, graphic_overlays, output_width, output_height
         )
         _timing_add("8_그래픽오버레이", scene_id, _time_t.perf_counter() - _t0)
+        _post_tick(scene_id, "그래픽 오버레이")
         if success and Path(gr_dst).exists():
             import shutil as _gr_ov
             _gr_ov.move(gr_dst, clip_path)
@@ -8843,17 +9301,20 @@ def run(
             clip_path, sl_dst, speed_lines, output_width, output_height
         )
         _timing_add("9_집중선", scene_id, _time_t.perf_counter() - _t0)
+        _post_tick(scene_id, "집중선")
         if success and Path(sl_dst).exists():
             import shutil as _sl_ov
             _sl_ov.move(sl_dst, clip_path)
             console.print(f"  [dim]씬 {scene_id}: 집중선 오버레이 {len(speed_lines)}개 적용[/dim]")
 
     console.print("  xfade dissolve 효과 적용하며 클립 연결 중...")
+    _pf(0.9, f"클립 연결 중 (디졸브, {len(clip_paths)}개)...")
     _t0 = _time_t.perf_counter()
     clip_start_times = _concat_with_dissolve_group_aware(
         clip_paths, clip_scene_ids, scene_group_ids, MUTED_OUTPUT, DISSOLVE_SEC
     )
     _timing_add("10_클립연결(디졸브)", "전체", _time_t.perf_counter() - _t0)
+    _pf(0.98, "타임라인·자막 갱신 중...")
     _timing_report()
     # #415 — 클립 생성 캐시 크기 관리. 미리보기 캐시와 같은 LRU(프로젝트별 1GB) 정책.
     try:
@@ -8900,6 +9361,7 @@ def run(
         from . import sbv_generator
         sbv_generator.run(force=True)
 
+    _pf(1.0, "영상 편집 완료")
     return timestamps
 
 
