@@ -24,6 +24,7 @@ from ..models import (
     CreateProjectRequest, ParseScenarioRequest, IndexFootageRequest,
     Project, SceneCard, FootageItem, FootageChunk, TextOverlay as TextOverlayModel,
     CreateProjectResponse, FootageAsset, FootageImportResult, FootageImportSkip,
+    ProjectSummary,
 )
 from .. import state as store
 from .. import keyed_locks as _keyed_locks
@@ -181,6 +182,37 @@ def duplicate_project(project_id: str):
 @router.get("", response_model=list[Project])
 def list_projects():
     return store.list_projects()
+
+
+def _summarize_project(p: Project) -> ProjectSummary:
+    """#434 — 홈 카드가 쓰는 값만 계산한다(프론트 ProjectCard 의 기존 계산과 같은 규칙)."""
+    scenes = p.scenes or []
+    matched = sum(1 for s in scenes if getattr(s, "footage", None) is not None)
+    tts_ready = 0
+    for s in scenes:
+        tts = getattr(s, "tts", None)
+        if tts is not None and getattr(tts, "status", None) == "ready":
+            tts_ready += 1
+    return ProjectSummary(
+        project_id=p.project_id,
+        name=p.name or "",
+        series=p.series or "",
+        created_at=p.created_at or "",
+        updated_at=p.updated_at or "",
+        scene_count=len(scenes),
+        matched_count=matched,
+        tts_ready_count=tts_ready,
+        editable=len(scenes) > 0 and matched == len(scenes),
+        output_width=p.output_width or 1920,
+        output_height=p.output_height or 1080,
+    )
+
+
+# 주의: "/{project_id}" 보다 먼저 선언해야 "summary" 가 project_id 로 잡히지 않는다.
+@router.get("/summary", response_model=list[ProjectSummary])
+def list_project_summaries():
+    """#434 — 홈 목록 전용 가벼운 응답. 기존 GET /api/projects 는 그대로 둔다."""
+    return [_summarize_project(p) for p in store.list_projects()]
 
 
 @router.get("/{project_id}", response_model=Project)

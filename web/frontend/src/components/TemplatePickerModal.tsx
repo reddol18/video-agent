@@ -57,7 +57,7 @@ export default function TemplatePickerModal({ open, onClose, onPick }: TemplateP
   if (!open) return null;
 
   return (
-    <div style={styles.backdrop} onClick={onClose}>
+    <div style={styles.backdrop} onClick={onClose} role="dialog" aria-modal="true" aria-label="템플릿으로 만들기">
       <div style={styles.modal} onClick={(e) => e.stopPropagation()}>
         <div style={styles.header}>
           <div style={styles.title}>템플릿으로 만들기</div>

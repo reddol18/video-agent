@@ -928,6 +928,26 @@ class Project(BaseModel):
     publish: Optional[PublishState] = None
 
 
+class ProjectSummary(BaseModel):
+    """#434 — 홈 목록 전용 가벼운 요약. GET /api/projects/summary 응답 항목.
+
+    홈 화면(프로젝트 카드·시리즈 묶음)이 실제로 읽는 값만 담는다.
+    전체 Project(씬·오버레이·자산 포함)는 85개 기준 약 5.9MB 라 홈 첫 화면이 늦게 뜬다.
+    """
+    project_id: str
+    name: str = ""
+    series: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+    scene_count: int = 0                  # 씬 수
+    matched_count: int = 0                # footage 가 지정된 씬 수
+    tts_ready_count: int = 0              # tts.status == "ready" 인 씬 수
+    editable: bool = False                # 씬 1개 이상 + 모든 씬에 footage 있음(홈 "편집 가능한 프로젝트" 구역)
+    # #435 2단계 — 홈 행의 화면비 아이콘·화면비 필터용(Project.output_width/height 그대로).
+    output_width: int = 1920
+    output_height: int = 1080
+
+
 # ── Request / Response bodies ──────────────────────────────────────────────
 
 class FootageImportOptions(BaseModel):

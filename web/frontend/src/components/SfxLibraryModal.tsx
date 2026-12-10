@@ -117,7 +117,7 @@ export default function SfxLibraryModal({ open, onClose }: { open: boolean; onCl
   if (!open) return null;
 
   return (
-    <div style={st.backdrop} onClick={onClose}>
+    <div style={st.backdrop} onClick={onClose} role="dialog" aria-modal="true" aria-label="효과음 라이브러리">
       <div style={st.modal} onClick={(e) => e.stopPropagation()}>
         <div style={st.header}>
           <div style={st.title}>🔊 효과음 라이브러리</div>

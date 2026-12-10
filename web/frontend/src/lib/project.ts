@@ -21,6 +21,7 @@ import {
   sourceToOutputTime,
   speedOutputDuration,
 } from "./speedRamp";
+import { toProjectSummary, type ProjectSummary } from "./projectSummary";
 
 /**
  * 옛 IndexedDB 데이터(force_sibling_dissolve) → 새 필드(force_split_scene_dissolve) 마이그레이션.
@@ -80,6 +81,35 @@ export async function listProjects(): Promise<Project[]> {
     } else {
       // 서버 우선이되, 서버 name이 비었으면 로컬 name으로 보완
       byId.set(lp.project_id, { ...sp, name: sp.name?.trim() ? sp.name : lp.name });
+    }
+  }
+  return Array.from(byId.values());
+}
+
+/**
+ * #434 — 홈 목록 전용. 서버 `GET /api/projects/summary`(가벼운 요약)와 로컬 IndexedDB 를
+ * listProjects 와 같은 규칙으로 병합한다(서버 우선, 로컬 전용 항목 포함, 서버 name 이 비면 로컬 name).
+ * 서버 미응답이면 로컬만 요약해 돌려준다.
+ */
+export async function listProjectSummaries(): Promise<ProjectSummary[]> {
+  const localPromise = dbListProjects().catch(() => [] as Project[]);
+  let server: ProjectSummary[] = [];
+  try {
+    const { api } = await import("../api/client");
+    server = (await api.get<ProjectSummary[]>("/api/projects/summary")).data;
+  } catch {
+    const local = await localPromise;
+    return local.map(toProjectSummary);
+  }
+  const local = await localPromise;
+  const byId = new Map<string, ProjectSummary>();
+  for (const s of server) byId.set(s.project_id, s);
+  for (const lp of local) {
+    const sp = byId.get(lp.project_id);
+    if (!sp) {
+      byId.set(lp.project_id, toProjectSummary(lp));
+    } else if (!sp.name?.trim() && lp.name) {
+      byId.set(lp.project_id, { ...sp, name: lp.name });
     }
   }
   return Array.from(byId.values());
