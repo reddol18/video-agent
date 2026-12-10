@@ -1,8 +1,8 @@
 /**
  * CostBadge (#301) — 모의 클라우드 비용 표시.
  *
- * Editor 상단에 작게 누적 비용 + 예상 비용을 보여주고,
- * 클릭하면 Phase별 breakdown 모달을 띄운다.
+ * Editor 상단에 "모의 비용 계산표" 버튼만 두고(#433 — 금액 미표시),
+ * 클릭하면 누적·예상·Phase별 breakdown 모달을 띄운다. 조회는 모달이 열린 동안만.
  *
  * 데이터:
  *   - GET /api/projects/{id}/cost       — 실제 누적
@@ -80,7 +80,9 @@ export default function CostBadge({ projectId, reloadKey = 0 }: Props) {
   const [loading, setLoading] = useState(false);
   const [tick, setTick] = useState(0);
 
+  // #433 — 모달이 열려 있을 때만 조회한다(닫혀 있으면 폴링 없음).
   useEffect(() => {
+    if (!open) return;
     let alive = true;
     setLoading(true);
     Promise.all([getCost(projectId).catch(() => null), previewCost(projectId).catch(() => null)])
@@ -91,44 +93,31 @@ export default function CostBadge({ projectId, reloadKey = 0 }: Props) {
       })
       .finally(() => alive && setLoading(false));
     return () => { alive = false; };
-  }, [projectId, reloadKey, tick]);
+  }, [open, projectId, reloadKey, tick]);
 
-  // 주기적 폴링 — 미리보기/썸네일 등 reload 트리거 없는 API 호출도 반영하기 위함.
-  // 모달이 열려 있을 때는 더 자주 갱신해서 사용자가 변화를 즉시 체감할 수 있게.
+  // 열린 동안 3초마다 갱신 — 미리보기/썸네일 등 reload 트리거 없는 API 호출도 반영.
   useEffect(() => {
-    const interval = open ? 3000 : 8000;
-    const t = setInterval(() => setTick((x) => x + 1), interval);
+    if (!open) return;
+    const t = setInterval(() => setTick((x) => x + 1), 3000);
     return () => clearInterval(t);
   }, [open]);
 
-  const actualTotal = actual?.total_usd ?? 0;
-  const previewTotal = preview?.total_usd ?? 0;
-
   return (
     <>
+      {/* #433 — 실제 청구로 오해하지 않도록 금액은 버튼에 표시하지 않는다. */}
       <button
         type="button"
         onClick={() => setOpen(true)}
         style={styles.badge}
-        title={
-          `지금까지 사용한 비용: ${fmtUsd(actualTotal)} (${fmtKrw(actualTotal)})\n` +
-          `렌더링 시 추가될 비용: ${fmtUsd(previewTotal)} (${fmtKrw(previewTotal)})\n` +
-          `(Hetzner CCX23 + Cloudflare R2 기준) — 클릭하여 세부 내역`
-        }
+        title="클라우드(Hetzner CCX23 + Cloudflare R2)로 운영한다고 가정한 모의 비용입니다. 실제로 청구되지 않습니다."
       >
-        💰 <span style={styles.badgeLabel}>지금까지</span>{" "}
-        <strong>{loading ? "..." : fmtKrwHuman(actualTotal)}</strong>
-        {previewTotal > 0 && (
-          <span style={styles.preview}>
-            {" · "}<span style={styles.badgeLabel}>렌더 시 +</span>{" "}
-            <strong>{fmtKrwHuman(previewTotal)}</strong>
-          </span>
-        )}
+        모의 비용 계산표
       </button>
       {open && (
         <CostModal
           actual={actual}
           preview={preview}
+          loading={loading && !actual && !preview}
           onClose={() => setOpen(false)}
         />
       )}
@@ -136,9 +125,10 @@ export default function CostBadge({ projectId, reloadKey = 0 }: Props) {
   );
 }
 
-function CostModal({ actual, preview, onClose }: {
+function CostModal({ actual, preview, loading, onClose }: {
   actual: CostBreakdown | null;
   preview: CostBreakdown | null;
+  loading: boolean;
   onClose: () => void;
 }) {
   return (
@@ -154,6 +144,11 @@ function CostModal({ actual, preview, onClose }: {
           </div>
           <button onClick={onClose} style={styles.closeBtn}>✕</button>
         </div>
+
+        <p style={styles.mockNotice}>
+          실제로 청구되는 금액이 아닙니다. 클라우드에서 운영한다고 가정하고 계산한 참고용 수치입니다.
+          {loading && " (불러오는 중…)"}
+        </p>
 
         <div style={styles.summaryRow}>
           <SummaryCard
@@ -354,8 +349,15 @@ const styles = {
     fontFamily: "ui-monospace, SFMono-Regular, monospace",
     whiteSpace: "nowrap" as const,
   },
-  preview: { color: "#888", marginLeft: 2 },
-  badgeLabel: { color: "#888", fontWeight: 400, fontSize: 11 },
+  mockNotice: {
+    margin: "0 0 16px 0",
+    padding: "8px 10px",
+    background: "#2a2410",
+    border: "1px solid #6b5a1f",
+    borderRadius: 6,
+    color: "#facc15",
+    fontSize: 12,
+  },
   modalOverlay: {
     position: "fixed" as const,
     inset: 0,

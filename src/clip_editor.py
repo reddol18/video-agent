@@ -2418,6 +2418,203 @@ def _composite_image_overlay_frames(
     return frame_idx
 
 
+# #411 — 이미지 오버레이를 PIL 프레임 합성(rgb24 파이프) 대신 ffmpeg overlay 필터로 합성한다.
+# 레이어 그림(이미지 contain 리사이즈·opacity·캡션)은 기존과 같이 PIL 로 1회 그려 PNG 로 넘기고,
+# 프레임마다 바뀌는 것(표시 구간·fade·slide/관통 오프셋)만 필터로 옮긴다.
+# zoom/pop(프레임마다 LANCZOS 리사이즈)·enter/exit 구간 겹침이 있는 씬은 기존 PIL 경로로 자동 폴백.
+# False 면 항상 기존 PIL 경로. ffmpeg 실패 시에도 기존 PIL 경로로 폴백한다.
+_IMAGE_OVERLAY_FFMPEG = True
+# 메인·이미지 스트림 공통 시간축(µs). 두 스트림 pts 를 같은 식으로 만들어 프레임 짝이 어긋나지 않게 한다.
+_IMAGE_OVERLAY_TB = 1000000
+# ffmpeg 그래프 끝에서 색 메타데이터를 rawvideo 파이프 입력(기존 PIL 경로 인코더)과 같게 비운다.
+# 기존 경로의 인코더는 태그 없는 rgb24 를 받아 yuv420p 로 바꿨으므로, 같은 변환·태그가 되게 맞춘다.
+_IMAGE_OVERLAY_RESET_COLOR = (
+    "setparams=range=unknown:color_primaries=unknown:color_trc=unknown:colorspace=unknown"
+)
+
+
+def _image_overlay_main_prefix(fps: float) -> str:
+    """메인 영상의 pts 를 PIL 경로의 t = frame_idx / fps 와 같게 다시 매기고 rgb24 로 바꾸는 필터."""
+    tb = _IMAGE_OVERLAY_TB
+    return f"settb=1/{tb},setpts=round(N*{tb}/{fps!r}),format=rgb24"
+
+
+def _image_overlay_motion_term(
+    effect: str, leaving: bool, prog_expr: str, off_w: float, off_h: float,
+) -> "tuple[str, str] | None":
+    """slide_in_*/관통 효과의 (dx, dy) ffmpeg 식. 이동 효과가 아니면 None.
+
+    _compute_image_overlay_transform 과 같은 값: 오프셋 = 방향 × 화면밖거리 × (1 - p)^3
+    (ease_out_cubic 의 남은 비율). p 는 진입 (t-start)/dur, 이탈 (end-t)/dur 을 0~1 로 자른 값.
+    """
+    if effect in _PASS_THROUGH_EFFECTS:
+        vec_in, vec_out = _PASS_THROUGH_VECTORS.get(effect, ((0.0, 0.0), (0.0, 0.0)))
+        vx, vy = vec_out if leaving else vec_in
+    elif effect == "slide_in_left":
+        vx, vy = -1.0, 0.0
+    elif effect == "slide_in_right":
+        vx, vy = 1.0, 0.0
+    elif effect == "slide_in_top":
+        vx, vy = 0.0, -1.0
+    elif effect == "slide_in_bottom":
+        vx, vy = 0.0, 1.0
+    else:
+        return None
+    rem = f"pow(1-{prog_expr},3)"
+    x_term = f"{vx * off_w!r}*{rem}" if vx else "0"
+    y_term = f"{vy * off_h!r}*{rem}" if vy else "0"
+    return x_term, y_term
+
+
+def _image_overlay_ffmpeg_chain(
+    overlay_layers: list[tuple],
+    tmp_dir: str,
+    fps: float,
+    video_width: int,
+    video_height: int,
+    clip_duration: "float | None",
+    first_input_idx: int,
+    src_label: str,
+    out_label: str,
+) -> "tuple[list[str], list[str]] | None":
+    """이미지 레이어들을 overlay 필터 체인으로 만든다. 반환: (추가 입력 인자, filter_complex 조각).
+
+    ffmpeg 로 같은 결과를 내기 어려운 레이어가 하나라도 있으면 None — 씬 전체를 PIL 경로로.
+
+    속성 매핑(_composite_image_overlay_frames 기준):
+    - 위치(bbox 좌상단 cx0, cy0)        → overlay x/y (화면 밖 부분은 overlay 가 잘라냄)
+    - 크기·종횡비·opacity·캡션           → 레이어 PNG 자체(PIL 로 이미 그린 그림을 그대로 사용)
+    - 표시 구간 t>=start, t<=end_sec     → overlay enable
+    - fade 진입/이탈 알파 배수           → fade=alpha=1 (in: st=start, out: st=end-exit_dur)
+    - slide_in_* / 관통 오프셋           → overlay x/y 식 (eval=frame, round)
+    - zoom / pop (프레임별 리사이즈)     → 지원 안 함(None → PIL)
+    - 진입·이탈 구간 겹침(min 알파 등)   → 지원 안 함(None → PIL)
+    합성은 overlay format=rgb (기존 PIL 처럼 RGB 에서 straight alpha 합성).
+    """
+    if not fps or fps <= 0:
+        return None
+    # 출력 길이를 원본에 고정하려면 길이가 필요하다 — 못 구하면 PIL 경로로.
+    if clip_duration is None or clip_duration <= 0:
+        return None
+    tb = _IMAGE_OVERLAY_TB
+    fps_r = repr(float(fps))
+    off_w = float(video_width) * 1.1
+    off_h = float(video_height) * 1.1
+    # 이미지 입력(1회 디코드 + loop) 길이 상한 — 원본보다 1초 여유(메인보다 먼저 끝나지 않게).
+    # 출력 길이는 각 overlay 의 shortest=1 이 메인 영상(먼저 끝나는 쪽)에 맞춘다.
+    bound = float(clip_duration) + 1.0
+
+    inputs: list[str] = []
+    parts: list[str] = [f"[{src_label}]{_image_overlay_main_prefix(fps)}[ib0]"]
+    for i, (crop_img, (cx0, cy0), start_sec, end_sec, ov_data) in enumerate(overlay_layers):
+        enter_effect, exit_effect, enter_dur, exit_dur = _get_overlay_effect_config(
+            ov_data, image_supported=True
+        )
+        try:
+            start = float(start_sec)
+            end_vis = None if end_sec is None else float(end_sec)
+        except (TypeError, ValueError):
+            return None
+        # _compute_image_overlay_transform 의 end: end_sec → 없으면 클립 길이 → 없으면 무한.
+        if end_vis is not None:
+            end_eff = end_vis
+        elif clip_duration is not None and clip_duration > 0:
+            end_eff = float(clip_duration)
+        else:
+            end_eff = None
+        do_enter = enter_dur > 0
+        do_exit = exit_dur > 0 and end_eff is not None
+        if (do_enter and enter_effect in ("zoom", "pop")) or (do_exit and exit_effect in ("zoom", "pop")):
+            return None
+        if do_enter and do_exit and start + enter_dur > end_eff - exit_dur:
+            return None  # 진입·이탈 구간이 겹침 — PIL 의 min(알파)/덮어쓰기 규칙은 PIL 로
+
+        png_path = str(Path(tmp_dir) / f"image_layer_{i:03d}.png")
+        crop_img.save(png_path, "PNG")
+        inputs += ["-i", png_path]
+
+        pre = [
+            "format=rgba",
+            "loop=loop=-1:size=1",
+            f"settb=1/{tb}",
+            f"setpts=round(N*{tb}/{fps_r})",
+            f"trim=end={bound:.6f}",
+        ]
+        if do_enter and enter_effect == "fade":
+            pre.append(f"fade=t=in:st={start:.6f}:d={enter_dur:.6f}:alpha=1")
+        if do_exit and exit_effect == "fade":
+            pre.append(f"fade=t=out:st={end_eff - exit_dur:.6f}:d={exit_dur:.6f}:alpha=1")
+
+        x_expr = "0"
+        y_expr = "0"
+        if do_enter:
+            term = _image_overlay_motion_term(
+                enter_effect, False, f"clip((t-{start:.6f})/{enter_dur:.6f},0,1)", off_w, off_h,
+            )
+            if term is not None:
+                x_expr = f"if(lt(t,{start + enter_dur:.6f}),{term[0]},0)"
+                y_expr = f"if(lt(t,{start + enter_dur:.6f}),{term[1]},0)"
+        if do_exit:
+            term = _image_overlay_motion_term(
+                exit_effect, True, f"clip(({end_eff:.6f}-t)/{exit_dur:.6f},0,1)", off_w, off_h,
+            )
+            if term is not None:
+                x_expr = f"if(gt(t,{end_eff - exit_dur:.6f}),{term[0]},{x_expr})"
+                y_expr = f"if(gt(t,{end_eff - exit_dur:.6f}),{term[1]},{y_expr})"
+        ox = str(int(cx0)) if x_expr == "0" else f"{int(cx0)}+round({x_expr})"
+        oy = str(int(cy0)) if y_expr == "0" else f"{int(cy0)}+round({y_expr})"
+
+        enable = f"gte(t,{start:.6f})"
+        if end_vis is not None:
+            enable += f"*lte(t,{end_vis:.6f})"
+
+        in_idx = first_input_idx + i
+        parts.append(f"[{in_idx}:v]{','.join(pre)}[il{i}]")
+        parts.append(
+            f"[ib{i}][il{i}]overlay=x='{ox}':y='{oy}':enable='{enable}'"
+            f":format=rgb:eval=frame:shortest=1[ib{i + 1}]"
+        )
+    parts.append(f"[ib{len(overlay_layers)}]{_IMAGE_OVERLAY_RESET_COLOR}[{out_label}]")
+    return inputs, parts
+
+
+def _apply_image_overlays_ffmpeg(
+    src_path: str,
+    out_path: str,
+    overlay_layers: list[tuple],
+    tmp_dir: str,
+    fps: float,
+    audio_tmp: "str | None",
+    video_width: int,
+    video_height: int,
+    clip_duration: "float | None",
+) -> bool:
+    """이미지 단독 씬 — overlay 필터 그래프로 디코드·합성·인코드 1회. 성공 시 True."""
+    chain = _image_overlay_ffmpeg_chain(
+        overlay_layers, tmp_dir, fps, video_width, video_height, clip_duration,
+        1, "0:v", "v",
+    )
+    if chain is None:
+        return False
+    ins, fc_parts = chain
+    cmd = [ffmpeg_bin(), "-y", "-i", src_path, *ins]
+    if audio_tmp:
+        cmd += ["-i", audio_tmp]
+    cmd += ["-filter_complex", ";".join(fc_parts), "-map", "[v]"]
+    if audio_tmp:
+        cmd += ["-map", f"{1 + len(overlay_layers)}:a", "-c:a", "copy"]
+    else:
+        cmd += ["-an"]
+    cmd += [*_video_encoder_args(60), "-pix_fmt", "yuv420p", out_path]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode == 0 and Path(out_path).exists() and Path(out_path).stat().st_size > 0:
+        return True
+    console.print(
+        f"  [yellow]이미지 오버레이 ffmpeg 합성 실패 → PIL 합성으로 재시도: {(r.stderr or '')[-200:]}[/yellow]"
+    )
+    return False
+
+
 def apply_image_overlays(
     src_path: str,
     dst_path: str,
@@ -2432,6 +2629,8 @@ def apply_image_overlays(
 
     성공 시 True 반환. 실패 시 src를 dst로 복사하고 False 반환.
     apply_shape_overlays / apply_graphic_overlays 와 동일한 decode→PIL composite→encode 파이프.
+    #411 — _IMAGE_OVERLAY_FFMPEG 이면 먼저 ffmpeg overlay 필터 경로(_apply_image_overlays_ffmpeg)를
+    시도하고, 지원 안 되는 레이어(zoom/pop 등)가 있거나 실패하면 위 PIL 파이프로 폴백한다.
     """
     import shutil
 
@@ -2454,6 +2653,20 @@ def apply_image_overlays(
 
         fps = _probe_video_fps(src_path)
         audio_tmp = _extract_overlay_audio(src_path, tmp_dir)
+        try:
+            clip_duration = get_duration(src_path)
+        except Exception:
+            clip_duration = None
+
+        # #411 — ffmpeg overlay 필터 경로(불가·실패 시 아래 기존 PIL 경로로).
+        if _IMAGE_OVERLAY_FFMPEG:
+            ff_out = str(Path(tmp_dir) / "image_overlay_ff.mp4")
+            if _apply_image_overlays_ffmpeg(
+                src_path, ff_out, overlay_layers, tmp_dir, fps, audio_tmp,
+                video_width, video_height, clip_duration,
+            ):
+                shutil.copy2(ff_out, dst_path)
+                return True
 
         overlay_out = str(Path(tmp_dir) / "image_overlay.mp4")
 
@@ -2477,11 +2690,6 @@ def apply_image_overlays(
         enc_cmd += [*_video_encoder_args(60),
                     "-pix_fmt", "yuv420p", overlay_out]
         enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
-
-        try:
-            clip_duration = get_duration(src_path)
-        except Exception:
-            clip_duration = None
 
         try:
             _composite_image_overlay_frames(
@@ -6832,6 +7040,8 @@ def apply_image_text_overlays(
 
     디코드(rgb24) → PIL 이미지 합성(apply_image_overlays 와 같은 루프) → 파이프 rawvideo →
     텍스트 필터 그래프(drawtext + PNG overlay 체인) → 인코드 1회. 중간 mp4 가 없다.
+    #411 — _IMAGE_OVERLAY_FFMPEG 이면 먼저 이미지 overlay 필터 + 텍스트 그래프를 한 ffmpeg 로
+    시도(파이프 없음)하고, 불가·실패 시 위 PIL 파이프 경로로 폴백한다.
 
     True  — dst_path 에 결과 저장.
     False — 아무것도 쓰지 않음. 호출 측이 기존 두 단계(apply_image_overlays →
@@ -6901,6 +7111,63 @@ def apply_image_text_overlays(
             img_clip_duration = get_duration(src_path)
         except Exception:
             img_clip_duration = None
+
+        # #411 — 이미지 overlay 필터 + 텍스트 그래프를 한 ffmpeg 에서(디코드·인코드 1회, 파이프 없음).
+        # 불가(None)·실패 시 아래 기존 파이프 경로(PIL 이미지 합성 → 텍스트 그래프)로.
+        ff_current: "str | None" = None
+        if _IMAGE_OVERLAY_FFMPEG:
+            img_chain = _image_overlay_ffmpeg_chain(
+                overlay_layers, tmp_dir, fps, img_w, img_h, img_clip_duration,
+                1, "0:v", "imgv",
+            )
+            if img_chain is not None:
+                img_ins, img_parts = img_chain
+                n_img = len(overlay_layers)
+                # 기존 파이프 경로의 "[0:v]format=yuv420p[base]" 와 같은 자리 — 입력만 이미지 합성 결과.
+                ff_parts: list[str] = list(img_parts) + ["[imgv]format=yuv420p[base]"]
+                ff_cur = "base"
+                if vf_parts:
+                    ff_dt_out = "dt" if first_specs else "v"
+                    ff_parts.append(f"[{ff_cur}]{','.join(vf_parts)}[{ff_dt_out}]")
+                    ff_cur = ff_dt_out
+                ff_text_ins: list[str] = []
+                if first_specs:
+                    t_ins, t_chain = _text_overlay_chain(first_specs, 1 + n_img, ff_cur, "v")
+                    ff_text_ins += t_ins
+                    ff_parts += t_chain
+                ff_out = str(Path(tmp_dir) / "image_text_ff.mp4")
+                ff_cmd = [ffmpeg_bin(), "-y", "-i", src_path, *img_ins, *ff_text_ins]
+                if audio_tmp:
+                    ff_cmd += ["-i", audio_tmp]
+                ff_cmd += ["-filter_complex", ";".join(ff_parts), "-map", "[v]"]
+                if audio_tmp:
+                    ff_cmd += ["-map", f"{1 + n_img + len(first_specs)}:a", "-c:a", "copy"]
+                else:
+                    ff_cmd += ["-an"]
+                ff_cmd += [*_video_encoder_args(60), "-pix_fmt", "yuv420p", ff_out]
+                r_ff = subprocess.run(
+                    ff_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+                if r_ff.returncode == 0 and Path(ff_out).exists() and Path(ff_out).stat().st_size > 0:
+                    ff_current = ff_out
+                else:
+                    console.print(
+                        f"  [yellow]이미지+텍스트 ffmpeg 합성 실패 → PIL 파이프 합성으로 재시도: "
+                        f"{(r_ff.stderr or '')[-200:]}[/yellow]"
+                    )
+
+        if ff_current is not None:
+            current = ff_current
+            if rest_specs:
+                _t_rest = _time_mod.perf_counter()
+                batched = _run_text_complex_batches(current, rest_specs, tmp_dir, "image_text_rest")
+                if batched:
+                    current = batched
+                else:
+                    current = _run_text_complex_each(current, rest_specs, tmp_dir, "image_text_rest_fb")
+                text_sec += _time_mod.perf_counter() - _t_rest
+            shutil.copy2(current, dst_path)
+            return True
 
         piped_out = str(Path(tmp_dir) / "image_text.mp4")
         enc_cmd = [
