@@ -96,6 +96,56 @@ def scene_visual_length(scene: Any) -> float:
     return max(tts0, base, seg_max_end, 1.0)
 
 
+def narration_end_sec(scene: Any) -> float:
+    """tts_speed 를 반영한 나레이션 끝 시각(초, 메타 기준). 나레이션이 없으면 0.0.
+
+    seg_0 길이와 모든 활성 segment 의 (offset + duration/tts_speed) 끝점 중 최대값.
+    segment 가 없는 레거시 씬은 scene.tts.duration_sec 로 폴백한다.
+    """
+    tts_speed = float(getattr(scene, "tts_speed", 1.0) or 1.0)
+    if tts_speed <= 0:
+        tts_speed = 1.0
+    segs = list(getattr(scene, "narration_segments", None) or [])
+    if not segs:
+        if (getattr(scene, "narration_text", "") or "").strip() and getattr(scene, "tts", None):
+            return float(scene.tts.duration_sec or 0.0) / tts_speed
+        return 0.0
+    end = 0.0
+    for s in segs:
+        text = getattr(s, "text", None)
+        if not (isinstance(text, str) and text.strip()):
+            continue
+        dur = float(s.duration_sec or 0.0)
+        if dur <= 0:
+            continue
+        e = float(s.offset_sec or 0.0) + dur / tts_speed
+        if e > end:
+            end = e
+    return end
+
+
+def image_scene_length(scene: Any, narration_end: float | None = None) -> float:
+    """이미지(kenburns) 씬의 화면 길이(초) — #438 정책. 미리보기·렌더·편집기 공통 기준.
+
+    1) 원래 씬 길이 = max(나레이션÷tts_speed, hint)  — 렌더 _build_sel 의 기존 기준
+    2) 화면 길이 = 1) 을 footage_speed(정속/ramp 모드)로 변환한 출력 길이
+    3) 나레이션(÷tts_speed) 이 2) 보다 길면 화면을 나레이션 끝까지 늘린다(잘림 방지).
+
+    footage_speed=1.0(정속)이면 결과는 1) 그대로다(기존 동작 보존).
+
+    Args:
+        narration_end: 나레이션 끝 시각(÷tts_speed 반영값). None 이면 메타로 계산.
+    """
+    from src.utils.speed_ramp import scene_output_duration
+
+    narr = narration_end_sec(scene) if narration_end is None else float(narration_end or 0.0)
+    hint = float(getattr(scene, "duration_hint_sec", 0) or 0)
+    base = max(narr, hint)
+    if base <= 0:
+        return 0.0
+    return max(scene_output_duration(base, scene), narr)
+
+
 def _atempo_chain(speed: float) -> str:
     """ffmpeg atempo 필터 문자열을 생성한다.
 

@@ -37,6 +37,7 @@ from .routers import (
     youtube_import,
     image_url_import,
     publish,
+    youtube_upload,
 )
 
 app = FastAPI(title="video-agent web editor API")
@@ -84,6 +85,9 @@ app.include_router(image_url_import.router)
 # #431 — 유튜브 업로드 준비(제목·설명·태그 + 썸네일). LLM 미호출 — 에이전트 큐 방식.
 app.include_router(publish.router)
 app.include_router(publish.pending_router)
+# #436 — 유튜브 API 비공개 업로드(OAuth loopback + resumable upload). 비밀값은 저장소 밖 폴더.
+app.include_router(youtube_upload.router)
+app.include_router(youtube_upload.auth_router)
 
 
 @app.websocket("/ws/{task_id}")

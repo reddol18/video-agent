@@ -1140,32 +1140,29 @@ def _do_render_inner(project_id: str, task_id: str, skip_subtitle: bool = False,
         #   기존 #382 정책 (seg_0 만 자동 연장) 은 사용자 의도와 달랐음 — 사용자가 추가한 TTS
         #   (seg_1+) 도 영상에 끝까지 들어가야 한다는 의도. 그렇지 않으면 영상이 seg_0 의 짧은
         #   길이에 맞춰 잘림.
-        segs = list(scene.narration_segments or [])
-        if not segs and scene.narration_text:
-            # 마이그레이션 누락 폴백 — narration_text 가 있으면 seg_0 가 있다고 가정한다.
-            tts_dur = float(scene.tts.duration_sec) if scene.tts else 0.0
-        else:
-            # 모든 활성 segment (text 있고 duration > 0) 의 끝점 최대값.
-            tts_dur = 0.0
-            for _s in segs:
-                _txt = getattr(_s, "text", None)
-                if not (isinstance(_txt, str) and _txt.strip()):
-                    continue
-                _dur = float(_s.duration_sec or 0.0)
-                if _dur <= 0:
-                    continue
-                _end = float(_s.offset_sec or 0.0) + _dur
-                if _end > tts_dur:
-                    tts_dur = _end
+        # #438 — merged wav 는 tts_speed 로 빨라진 나레이션이므로 끝점도 ÷tts_speed 로 잡는다.
+        #   (tts_speed=1.0 이면 기존 계산과 동일: 활성 segment 끝점 최대값 / 레거시 tts 길이.)
+        from ..narration_merge import (
+            narration_end_sec as _narration_end_sec,
+            image_scene_length as _image_scene_length,
+        )
+        tts_dur = _narration_end_sec(scene)
         # duration_hint_sec 은 "씬 길이 하한"이다. 나레이션이 끝난 뒤에도 화면이 유지돼야
         # 하는 컷(펀치라인 자막, 문서 스크롤 등)은 hint 로 길이를 늘려 쓴다.
         # 이 값을 빼먹으면 clip_editor 의 `clip_duration = tts_dur or ...` 가 TTS 길이만
         # 보게 되어, 씬이 hint 보다 짧게 잘리고 오디오 트랙도 그만큼 짧아진다.
         # (실측 회귀: 씬3 hint 5.5s / TTS 2.8s → 렌더 결과 3.57s 로 잘림.)
         _hint = float(getattr(scene, "duration_hint_sec", 0) or 0)
-        tts_dur = max(tts_dur, _hint)
-        clip_dur = max(trim_end - trim_start, tts_dur, 1.0)
         footage_type = scene.footage.type  # type: ignore[union-attr]
+        if footage_type in ("kenburns", "kenburns_copy_img"):
+            # #438 — 이미지 씬은 clip_editor 가 footage_speed 를 쓰지 않고 tts_duration_sec
+            # 길이로 클립을 만든다. 화면 길이를 여기서 footage_speed 로 확정해 넘긴다
+            # (나레이션÷tts_speed 보다 짧아지지 않음). footage_speed=1.0 이면 기존과 같은
+            # max(tts, hint).
+            tts_dur = _image_scene_length(scene, tts_dur)
+        else:
+            tts_dur = max(tts_dur, _hint)
+        clip_dur = max(trim_end - trim_start, tts_dur, 1.0)
         footage_speed = scene.footage_speed if hasattr(scene, "footage_speed") and scene.footage_speed else 1.0
         # 분할 씬 여부 — footage에 clip_start_sec / clip_end_sec이 명시되어 있으면 True.
         # clip_editor가 group_offsets를 무시하고 trim_start/trim_end를 그대로 사용해야 한다.
@@ -1481,6 +1478,8 @@ def _do_render_inner(project_id: str, task_id: str, skip_subtitle: bool = False,
         # #393 — 씬 길이 / merged WAV 합성은 narration_merge 공통 유틸로 위임.
         # preview(`_make_scene_preview`) 도 같은 모듈을 호출해 동일한 결과를 얻는다.
         from ..narration_merge import scene_visual_length as _scene_visual_length
+        from ..narration_merge import image_scene_length as _image_scene_length_tl
+        from src.utils.speed_ramp import scene_output_duration as _scene_output_duration_tl
 
         def _build_merged_wav(scene, merged_path: Path) -> float:
             return _merge_wav(scene, narr_dir, merged_path, log=_log)
@@ -1496,10 +1495,23 @@ def _do_render_inner(project_id: str, task_id: str, skip_subtitle: bool = False,
             # 자막용 텍스트 — segment 단위 sbv 생성에 사용. SBV 생성기는 segments
             # 필드를 보면 segment 단위로 자막을 만들고, 없으면 옛 동작(전체 텍스트) 으로 폴백한다.
             scene_dur = _scene_visual_length(scene)
+            # #438 — 이미지 씬은 footage_speed 로 화면 길이가 바뀐다. 클립 길이(_build_sel)와
+            # 같은 기준으로 자막 클램프 상한을 잡는다(나레이션 끝보다 짧아지지 않음).
+            # footage_speed 가 실질 1.0(정속, 출력 길이 불변)인 씬은 건드리지 않는다(기존 동작 보존).
+            if (scene.footage is not None
+                    and getattr(scene.footage, "type", None) in ("kenburns", "kenburns_copy_img")
+                    and abs(_scene_output_duration_tl(10.0, scene) - 10.0) > 1e-6):
+                _img_len = _image_scene_length_tl(scene)
+                if _img_len > 0:
+                    scene_dur = _img_len
+            # 나레이션은 tts_speed 로 빨라져 재생되므로 자막 끝도 ÷tts_speed (1.0 이면 기존과 동일).
+            _ts_sbv = float(getattr(scene, "tts_speed", 1.0) or 1.0)
+            if _ts_sbv <= 0:
+                _ts_sbv = 1.0
             sbv_segments = []
             for seg in segs_active:
                 seg_start = float(seg.offset_sec or 0.0)
-                seg_end = seg_start + float(seg.duration_sec or 0.0)
+                seg_end = seg_start + float(seg.duration_sec or 0.0) / _ts_sbv
                 # 넘침은 씬 경계에서 잘림 (이슈 본문 명시).
                 if seg_end > scene_dur:
                     seg_end = scene_dur

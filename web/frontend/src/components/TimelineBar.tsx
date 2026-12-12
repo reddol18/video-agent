@@ -706,6 +706,7 @@ function renderSegmentBookmarkTrack(
     seg: NarrationSegment;
     sceneDur: number;
     globalSec: number;
+    ttsSpeed: number;
   };
   const entries: Entry[] = [];
   for (let i = 0; i < sorted.length; i++) {
@@ -727,6 +728,7 @@ function renderSegmentBookmarkTrack(
         seg,
         sceneDur,
         globalSec,
+        ttsSpeed: scene.tts_speed ?? 1.0,
       });
     }
   }
@@ -735,7 +737,7 @@ function renderSegmentBookmarkTrack(
   return (
     <div style={styles.bookmarkTrack} title="TTS 책갈피 트랙">
       {entries.map((e) => {
-        const overflow = isSegmentOverflow(e.seg, e.sceneDur);
+        const overflow = isSegmentOverflow(e.seg, e.sceneDur, e.ttsSpeed);
         const isErr = e.seg.status === "error";
         const style: React.CSSProperties = {
           ...styles.bookmark,

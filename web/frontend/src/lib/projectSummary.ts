@@ -23,6 +23,10 @@ export interface ProjectSummary {
   /** #435 2단계 — 출력 해상도(화면비 아이콘·필터). 옛 캐시·옛 서버 응답에는 없을 수 있다 → 1920×1080 으로 본다. */
   output_width?: number;
   output_height?: number;
+  /** #436 — 유튜브 업로드 기록(올린 적 없으면 빈 문자열/없음). */
+  youtube_video_id?: string;
+  youtube_privacy_status?: string;
+  youtube_uploaded_at?: string;
 }
 
 /** #435 — 세로(숏츠) 화면비 여부. 높이가 폭보다 크면 세로. 값이 없으면 기본 1920×1080(가로). */

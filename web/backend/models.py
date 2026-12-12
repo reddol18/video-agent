@@ -863,11 +863,74 @@ class PublishRequest(BaseModel):
     resolution_note: Optional[str] = None    # 에이전트의 답변/처리 요약 (대화 응답으로 표시)
 
 
+# ── #436 — 유튜브 API 비공개 업로드 ─────────────────────────────────────────
+# 편집기에서 YouTube Data API v3 로 비공개(임시저장) 업로드까지만 한다.
+# 최종 화면·카드·댓글·공개 예약은 사용자가 스튜디오에서 마저 한다(API 범위 밖).
+
+class YoutubeLocalization(BaseModel):
+    """다른 언어 제목·설명 (snippet.defaultLanguage 가 있어야 적용된다)."""
+    title: str = ""
+    description: str = ""
+
+
+class YoutubeUploadOptions(BaseModel):
+    """API 로 지정할 수 있는 업로드 옵션. 시리즈 기본값 / 프로젝트별 값 양쪽에 같은 모양을 쓴다."""
+    privacy_status: Literal["private", "unlisted", "public"] = "private"
+    notify_subscribers: bool = False             # videos.insert notifySubscribers (사용자 지정 기본 false, YouTube 기본은 true)
+    made_for_kids: bool = False                  # status.selfDeclaredMadeForKids
+    contains_synthetic_media: bool = True        # status.containsSyntheticMedia (AI 나레이션 — 기본 켬)
+    # paidProductPlacementDetails.hasPaidProductPlacement — 2026-11-16 부터 기본값이 없어 항상 명시해 보낸다.
+    has_paid_product_placement: bool = False
+    category_id: str = "22"                      # 22 = People & Blogs
+    default_language: str = "ko"                 # snippet.defaultLanguage (제목·설명 언어)
+    default_audio_language: str = "ko"           # snippet.defaultAudioLanguage (음성 언어)
+    license: Literal["youtube", "creativeCommon"] = "youtube"
+    embeddable: bool = True
+    public_stats_viewable: bool = True
+    recording_date: str = ""                     # "YYYY-MM-DD" — 위치(location)는 넣지 않는다
+    localizations: dict[str, YoutubeLocalization] = Field(default_factory=dict)
+    playlist_id: str = ""                        # 업로드 후 playlistItems.insert
+    playlist_title: str = ""                     # 화면 표시용
+    auto_chapters: bool = False                  # 설명란 끝에 렌더 타임라인 기준 챕터(00:00 ...) 자동 추가
+    upload_captions: bool = True                 # final_output.sbv → captions.insert
+    caption_language: str = "ko"
+    caption_name: str = ""                       # 자막 트랙 이름(비우면 언어명만)
+
+
+class YoutubeUploadRecord(BaseModel):
+    """업로드 결과 기록 1건."""
+    video_id: str
+    url: str = ""
+    studio_url: str = ""
+    privacy_status: str = "private"
+    uploaded_at: str = ""
+    title: str = ""
+    video_file: str = ""                         # 올린 파일명 (final_output.mp4 / final_with_bgm.mp4)
+    video_size_bytes: int = 0
+    thumbnail_id: Optional[str] = None
+    thumbnail_set: bool = False
+    thumbnail_error: Optional[str] = None
+    captions_set: bool = False
+    captions_error: Optional[str] = None
+    playlist_added: bool = False
+    playlist_error: Optional[str] = None
+    chapters_count: int = 0
+    options: YoutubeUploadOptions = Field(default_factory=YoutubeUploadOptions)
+    warnings: list[str] = Field(default_factory=list)
+
+
 class PublishState(BaseModel):
     metadata: PublishMetadata = Field(default_factory=PublishMetadata)
     thumbnails: list[PublishThumbnail] = Field(default_factory=list)
     frames: list[PublishFrame] = Field(default_factory=list)
     requests: list[PublishRequest] = Field(default_factory=list)
+    # #436 — 이 프로젝트의 업로드 옵션(None 이면 시리즈 기본값 → 전역 기본값으로 채운다).
+    youtube_options: Optional[YoutubeUploadOptions] = None
+    youtube_thumbnail_id: Optional[str] = None   # 업로드에 쓸 썸네일(마지막 선택)
+    # 가장 최근 업로드 기록과 이전 기록들(재업로드 시 앞의 것이 history 로 밀린다).
+    # publish 아래에 두므로 프로젝트 복제 시(dup.publish=None) 함께 비워진다.
+    youtube_upload: Optional[YoutubeUploadRecord] = None
+    youtube_upload_history: list[YoutubeUploadRecord] = Field(default_factory=list)
 
 
 class Project(BaseModel):
@@ -946,6 +1009,10 @@ class ProjectSummary(BaseModel):
     # #435 2단계 — 홈 행의 화면비 아이콘·화면비 필터용(Project.output_width/height 그대로).
     output_width: int = 1920
     output_height: int = 1080
+    # #436 — 유튜브 업로드 기록(홈 행 표시용). 올린 적 없으면 빈 문자열.
+    youtube_video_id: str = ""
+    youtube_privacy_status: str = ""
+    youtube_uploaded_at: str = ""
 
 
 # ── Request / Response bodies ──────────────────────────────────────────────

@@ -315,6 +315,20 @@ class FinalStageKey:
     scene_count: int
 
     def to_payload(self) -> dict:
+        payload = self._base_payload()
+        # #438 — 속도(footage_speed/tts_speed)가 1.0 이 아닌 씬은 미리보기 길이 계산 로직이
+        # 바뀌었다. 씬 상태가 같아도 옛 결과(나레이션이 잘린 mp4)가 HIT 되지 않도록 로직
+        # 리비전을 키에 넣는다. 속도 1.0 씬은 결과가 같으므로 키를 바꾸지 않는다(캐시 유지).
+        try:
+            _fs = float(self.scene_state.get("footage_speed", 1.0) or 1.0)
+            _ts = float(self.scene_state.get("tts_speed", 1.0) or 1.0)
+        except (TypeError, ValueError, AttributeError):
+            _fs, _ts = 1.0, 1.0
+        if abs(_fs - 1.0) > 1e-9 or abs(_ts - 1.0) > 1e-9:
+            payload["speed_logic"] = 438
+        return payload
+
+    def _base_payload(self) -> dict:
         return {
             "scene": _prune_scene_state(self.scene_state),
             "footage": self.footage_sig,

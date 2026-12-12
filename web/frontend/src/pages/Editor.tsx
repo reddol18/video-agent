@@ -9251,7 +9251,7 @@ function NarrationSegmentInspector({
   }, [editing?.segId, pendingAdd?.offsetSec, targetSeg]);
 
   const overflowWarn = targetSeg
-    ? _isSegmentOverflow(targetSeg, sceneDur)
+    ? _isSegmentOverflow(targetSeg, sceneDur, scene.tts_speed ?? 1.0)
     : pendingAdd
     ? pendingAdd.offsetSec > sceneDur
     : false;

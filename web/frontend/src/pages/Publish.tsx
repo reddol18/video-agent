@@ -20,6 +20,7 @@ import {
   updatePublishMetadata,
   updatePublishThumbnail,
 } from "../api/publish";
+import YoutubeUploadPanel from "../components/YoutubeUploadPanel";
 
 const MAX_THUMBNAILS = 3;
 const TITLE_MAX = 100;
@@ -376,6 +377,14 @@ export default function Publish({ projectId, projectName, onBack }: {
           </div>
         </section>
       </div>
+
+      {/* ── #436 유튜브에 올리기 (비공개 업로드 + API 옵션) ── */}
+      <YoutubeUploadPanel
+        projectId={projectId}
+        thumbnails={state.thumbnails}
+        refreshKey={`${state.metadata.updated_at}|${state.thumbnails.map((t) => `${t.id}:${t.rendered_at ?? ""}:${t.updated_at}`).join(",")}`}
+        onChanged={reload}
+      />
     </div>
   );
 }

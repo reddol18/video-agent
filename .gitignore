@@ -13,6 +13,8 @@ wheels/
 .env
 gcp-credentials.json
 gcp_key.json
+client_secret*.json
+token.json
 *.code-workspace
 
 # 파이프라인 산출물

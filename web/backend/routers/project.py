@@ -193,7 +193,12 @@ def _summarize_project(p: Project) -> ProjectSummary:
         tts = getattr(s, "tts", None)
         if tts is not None and getattr(tts, "status", None) == "ready":
             tts_ready += 1
+    # #436 — 유튜브 업로드 기록(있으면 홈 행에 표시).
+    yt = p.publish.youtube_upload if p.publish else None
     return ProjectSummary(
+        youtube_video_id=yt.video_id if yt else "",
+        youtube_privacy_status=yt.privacy_status if yt else "",
+        youtube_uploaded_at=yt.uploaded_at if yt else "",
         project_id=p.project_id,
         name=p.name or "",
         series=p.series or "",
@@ -3486,6 +3491,13 @@ def _scene_preview_render_impl(
             sp = footage_speed if (footage_speed and footage_speed > 0) else 1.0
             from src.utils.speed_ramp import output_duration as _spd_out_dur
             dur = _spd_out_dur(base_dur, _spd_mode, sp, _spd_hold, _spd_accel, base=_spd_base)
+            # #438 — tts_path(merged wav)는 이미 tts_speed 로 빨라진 나레이션이다. 화면 길이를
+            # footage_speed 로 줄이다 나레이션보다 짧아지면 `-t dur` 가 나레이션 끝을 잘랐다
+            # (footage_speed=tts_speed=1.2 → 나레이션 N/1.2 를 화면 N/1.44 에서 자름).
+            # 화면은 나레이션 끝보다 짧아지지 않게 한다(narration_merge.image_scene_length 와 같은 정책).
+            # footage_speed=1.0 이면 dur=base_dur >= tts_dur 라 결과 불변.
+            if tts_dur and tts_dur > dur:
+                dur = tts_dur
             fps = 30
             total_frames = max(1, int(round(dur * fps)))
 

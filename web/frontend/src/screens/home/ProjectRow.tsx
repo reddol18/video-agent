@@ -11,6 +11,20 @@ const DBLCLICK_WAIT_MS = 250;
 const LONG_PRESS_MS = 500;
 const LONG_PRESS_MOVE_PX = 10;
 
+/** #436 — 유튜브 업로드 표시. */
+const YT_PRIVACY_LABEL: Record<string, string> = { private: "비공개", unlisted: "일부 공개", public: "공개" };
+const ytBadgeStyle: React.CSSProperties = {
+  flexShrink: 0,
+  fontSize: 11,
+  color: "#fca5a5",
+  background: "#3b1212",
+  border: "1px solid #5b1d1d",
+  borderRadius: 999,
+  padding: "1px 8px",
+  textDecoration: "none",
+  whiteSpace: "nowrap",
+};
+
 /** #435 4단계 — 검색어와 일치한 글자를 <mark> 로 감싼다(일치 없으면 원문 그대로). */
 function renderHighlighted(text: string, query: string): React.ReactNode {
   if (!query) return text;
@@ -318,6 +332,24 @@ export default function ProjectRow({
 
   const scenesNode = <span style={styles.rowMeta}>씬 {total}</span>;
 
+  // #436 — 유튜브에 올린 프로젝트 표시. 누르면 스튜디오 편집 화면(행 열기와 분리).
+  const ytId = project.youtube_video_id || "";
+  const ytPrivacy = YT_PRIVACY_LABEL[project.youtube_privacy_status || ""] ?? "";
+  const ytUploaded = formatFullDateTime(project.youtube_uploaded_at || "");
+  const ytNode = ytId ? (
+    <a
+      href={`https://studio.youtube.com/video/${ytId}/edit`}
+      target="_blank"
+      rel="noreferrer"
+      onClick={stop}
+      draggable={false}
+      style={ytBadgeStyle}
+      title={`유튜브에 올림${ytPrivacy ? ` (${ytPrivacy})` : ""}${ytUploaded ? ` · ${ytUploaded}` : ""}\n누르면 유튜브 스튜디오에서 엽니다`}
+    >
+      ▶ 유튜브{ytPrivacy ? ` · ${ytPrivacy}` : ""}
+    </a>
+  ) : null;
+
   const badge = editable ? (
     <span style={styles.badgeReady} title={`모든 씬에 footage 지정됨 · TTS ${ttsReady}/${total}`}>✓ 편집 가능</span>
   ) : (
@@ -373,6 +405,7 @@ export default function ProjectRow({
               {seriesNode}
               {scenesNode}
               {badge}
+              {ytNode}
               <span style={{ ...styles.rowTime, minWidth: 0, textAlign: "left" }}>{relDate}</span>
             </div>
           )}
@@ -400,6 +433,7 @@ export default function ProjectRow({
         <>
           {scenesNode}
           {badge}
+          {ytNode}
           {timeNode}
           <button
             type="button"

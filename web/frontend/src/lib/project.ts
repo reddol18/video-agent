@@ -432,7 +432,13 @@ export function computeSceneVisualDuration(
       ? (scene.tts!.duration_sec as number)
       : 0;
   const ttsDurRaw = seg0Dur > 0 ? seg0Dur : legacyTtsDur;
-  const tts0 = ttsDurRaw > 0 ? ttsDurRaw : 0;
+  // #438 — 나레이션은 tts_speed 로 빨라져 재생된다(백엔드 merged wav atempo). 길이도 ÷tts_speed.
+  //   tts_speed=1.0 이면 기존 값과 동일.
+  const ttsSpeedRaw = scene.tts_speed;
+  const ttsSpeed = typeof ttsSpeedRaw === "number" && isFinite(ttsSpeedRaw) && ttsSpeedRaw > 0
+    ? ttsSpeedRaw
+    : 1.0;
+  const tts0 = ttsDurRaw > 0 ? ttsDurRaw / ttsSpeed : 0;
   const hintRaw = scene.duration_hint_sec ?? 0;
   const hint = hintRaw > 0 ? hintRaw : 0;
   const speed = typeof scene.footage_speed === "number" && isFinite(scene.footage_speed) && scene.footage_speed > 0
@@ -481,7 +487,14 @@ export function computeSceneVisualDuration(
   }
 
   // ④ image/kenburns/기타 + footage 정보 부재 시: TTS / hint / 1.0.
-  return Math.max(tts0, hint, 1.0);
+  //   #438 — 이미지(kenburns) 씬은 화면 길이를 footage_speed 로 변환하되 나레이션(÷tts_speed)
+  //   보다 짧아지지 않게 한다(백엔드 narration_merge.image_scene_length 와 같은 정책).
+  //   footage_speed=1.0 이면 speedOutputDuration(L)=L 이라 기존 값과 동일.
+  const baseLen = Math.max(tts0, hint, 1.0);
+  if (footage && (footage.type === "kenburns" || footage.type === "kenburns_copy_img")) {
+    return Math.max(speedOutputDuration(baseLen, speedSpec), tts0);
+  }
+  return baseLen;
 }
 
 /** filename 으로 FootageItem.duration_sec 조회. 배열/맵 모두 지원.
@@ -718,8 +731,11 @@ export function rescaleSceneOverlayTimingsForSpeed(
 export function isSegmentOverflow(
   segment: NarrationSegment,
   sceneVisualDuration: number,
+  ttsSpeed: number = 1.0,
 ): boolean {
-  const end = (segment.offset_sec ?? 0) + (segment.duration_sec ?? 0);
+  // #438 — 나레이션은 tts_speed 로 빨라져 재생되므로 재생 길이는 duration_sec ÷ tts_speed.
+  const sp = typeof ttsSpeed === "number" && isFinite(ttsSpeed) && ttsSpeed > 0 ? ttsSpeed : 1.0;
+  const end = (segment.offset_sec ?? 0) + (segment.duration_sec ?? 0) / sp;
   return end > sceneVisualDuration + 0.001;
 }
 

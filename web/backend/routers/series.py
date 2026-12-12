@@ -142,6 +142,10 @@ def rename_series(series_id: str, req: UpdateSeriesRequest):
     target.name = name
     _dump_series(items)
 
+    # #436 — 시리즈별 유튜브 업로드 기본값도 새 이름으로 옮긴다.
+    from .youtube_upload import rename_series_defaults
+    rename_series_defaults(old_name, name)
+
     # 소속 프로젝트 series 값 일괄 갱신(일관성 유지).
     for p in store.list_projects():
         if (getattr(p, "series", "") or "").strip() == old_name:
@@ -160,6 +164,10 @@ def delete_series(series_id: str):
 
     remaining = [it for it in items if it.id != series_id]
     _dump_series(remaining)
+
+    # #436 — 시리즈별 유튜브 업로드 기본값도 지운다.
+    from .youtube_upload import delete_series_defaults
+    delete_series_defaults(target.name)
 
     # 소속 프로젝트 series 초기화(프로젝트 자체는 유지).
     for p in store.list_projects():

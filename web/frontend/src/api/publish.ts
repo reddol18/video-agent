@@ -138,6 +138,189 @@ export const resolvePublishRequestByUser = (pid: string, requestId: string, note
     })
     .then((r) => r.data);
 
+// ── #436 — 유튜브 API 비공개 업로드 ─────────────────────────────────────────
+
+export interface YoutubeLocalization {
+  title: string;
+  description: string;
+}
+
+export type YoutubePrivacy = "private" | "unlisted" | "public";
+
+export interface YoutubeUploadOptions {
+  privacy_status: YoutubePrivacy;
+  notify_subscribers: boolean;
+  made_for_kids: boolean;
+  contains_synthetic_media: boolean;
+  has_paid_product_placement: boolean;
+  category_id: string;
+  default_language: string;
+  default_audio_language: string;
+  license: "youtube" | "creativeCommon";
+  embeddable: boolean;
+  public_stats_viewable: boolean;
+  recording_date: string;
+  localizations: Record<string, YoutubeLocalization>;
+  playlist_id: string;
+  playlist_title: string;
+  auto_chapters: boolean;
+  upload_captions: boolean;
+  caption_language: string;
+  caption_name: string;
+}
+
+export interface YoutubeUploadRecord {
+  video_id: string;
+  url: string;
+  studio_url: string;
+  privacy_status: string;
+  uploaded_at: string;
+  title: string;
+  video_file: string;
+  video_size_bytes: number;
+  thumbnail_id: string | null;
+  thumbnail_set: boolean;
+  thumbnail_error: string | null;
+  captions_set: boolean;
+  captions_error: string | null;
+  playlist_added: boolean;
+  playlist_error: string | null;
+  chapters_count: number;
+  options: YoutubeUploadOptions;
+  warnings: string[];
+}
+
+export interface YoutubeFileInfo {
+  file: string;
+  exists: boolean;
+  size_bytes: number;
+  modified_at: string | null;
+}
+
+export interface YoutubePreflight {
+  errors: string[];
+  warnings: string[];
+  videos: Record<"final" | "final_with_bgm", YoutubeFileInfo>;
+  subtitle: YoutubeFileInfo;
+  series: string;
+}
+
+export interface YoutubeJob {
+  status: "idle" | "running" | "done" | "error";
+  task_id?: string;
+  stage?: string;
+  percent?: number;
+  message?: string;
+  error?: string | null;
+  error_code?: string | null;
+  started_at?: string;
+  finished_at?: string | null;
+  warnings?: string[];
+  record?: YoutubeUploadRecord;
+}
+
+export interface YoutubeState {
+  options: YoutubeUploadOptions;
+  options_source: "project" | "series" | "default";
+  series: string;
+  series_defaults: YoutubeUploadOptions | null;
+  thumbnail_id: string | null;
+  record: YoutubeUploadRecord | null;
+  history: YoutubeUploadRecord[];
+  preflight: YoutubePreflight;
+  job: YoutubeJob;
+  categories: { id: string; label: string }[];
+  studio_todo: string[];
+}
+
+export interface YoutubeAuthStatus {
+  configured: boolean;
+  config_error: string | null;
+  client_file: string;
+  token_file: string;
+  logged_in: boolean;
+  needs_relogin: boolean;
+  channel_title: string;
+  channel_id: string;
+  granted_scopes_ok: boolean;
+  login_pending: boolean;
+  warnings: string[];
+  login: { pending: boolean; error: string | null };
+}
+
+export interface YoutubeChapters {
+  chapters: { start_sec: number; title: string }[];
+  text: string;
+  warnings: string[];
+}
+
+export type YoutubeVideoSource = "final" | "final_with_bgm";
+
+export const getYoutubeState = (pid: string, videoSource: YoutubeVideoSource = "final") =>
+  api.get<YoutubeState>(`${base(pid)}/youtube`, { params: { video_source: videoSource } }).then((r) => r.data);
+
+export const saveYoutubeOptions = (pid: string, options: YoutubeUploadOptions, thumbnailId: string | null) =>
+  api
+    .put<{ ok: boolean; options: YoutubeUploadOptions }>(`${base(pid)}/youtube/options`, {
+      options,
+      thumbnail_id: thumbnailId,
+    })
+    .then((r) => r.data);
+
+export const resetYoutubeOptions = (pid: string) =>
+  api
+    .delete<{ ok: boolean; options: YoutubeUploadOptions; options_source: YoutubeState["options_source"] }>(
+      `${base(pid)}/youtube/options`,
+    )
+    .then((r) => r.data);
+
+export const saveYoutubeSeriesDefaults = (pid: string, options: YoutubeUploadOptions) =>
+  api
+    .put<{ ok: boolean; series: string; options: YoutubeUploadOptions }>(`${base(pid)}/youtube/series-defaults`, {
+      options,
+    })
+    .then((r) => r.data);
+
+export const getYoutubeChapters = (pid: string) =>
+  api.get<YoutubeChapters>(`${base(pid)}/youtube/chapters`).then((r) => r.data);
+
+export const getYoutubeJob = (pid: string) =>
+  api.get<YoutubeJob>(`${base(pid)}/youtube/job`).then((r) => r.data);
+
+export const startYoutubeUpload = (
+  pid: string,
+  body: {
+    options: YoutubeUploadOptions;
+    thumbnail_id: string | null;
+    video_source: YoutubeVideoSource;
+    confirm_reupload: boolean;
+  },
+) =>
+  api
+    .post<{ task_id: string; warnings: string[] }>(`${base(pid)}/youtube/upload`, body)
+    .then((r) => r.data);
+
+export const retryYoutubeExtras = (pid: string) =>
+  api.post<YoutubeUploadRecord>(`${base(pid)}/youtube/retry-extras`).then((r) => r.data);
+
+export const getYoutubeAuthStatus = (check = false) =>
+  api.get<YoutubeAuthStatus>("/api/youtube/auth/status", { params: { check } }).then((r) => r.data);
+
+export const startYoutubeLogin = () =>
+  api.post<{ auth_url: string }>("/api/youtube/auth/login").then((r) => r.data);
+
+export const youtubeLogout = () => api.post("/api/youtube/auth/logout").then((r) => r.data);
+
+export const listYoutubePlaylists = () =>
+  api
+    .get<{ playlists: { id: string; title: string; privacy_status: string }[] }>("/api/youtube/playlists")
+    .then((r) => r.data.playlists);
+
+/** axios 오류의 HTTP 상태 코드(없으면 0). */
+export function publishErrorStatus(e: unknown): number {
+  return (e as { response?: { status?: number } })?.response?.status ?? 0;
+}
+
 /** axios 오류에서 서버 detail 메시지를 뽑는다. */
 export function publishErrorMessage(e: unknown): string {
   const anyE = e as { response?: { data?: { detail?: unknown } }; message?: string };
