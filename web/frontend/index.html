@@ -2,7 +2,11 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="theme-color" content="#0b0a2e" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <!-- #310 — 텍스트 오버레이 클라 합성용 폰트. 백엔드 PIL 이 같은 family 명을 탐색하므로
          브라우저와 백엔드 사이의 폰트 메트릭 차이를 최소화한다. 미세한 anti-aliasing 차이는
@@ -13,7 +17,7 @@
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;700&family=Do+Hyeon&display=swap"
     />
-    <title>frontend</title>
+    <title>video-agent</title>
   </head>
   <body>
     <div id="root"></div>
