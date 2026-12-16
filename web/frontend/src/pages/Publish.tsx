@@ -8,14 +8,15 @@ import {
   type PublishMetadata,
   type PublishRequest,
   type PublishState,
+  type PublishTarget,
   type PublishThumbnail,
+  PUBLISH_TARGET_LABEL,
   capturePublishFrames,
   createPublishRequest,
   createPublishThumbnail,
   deletePublishFrame,
   deletePublishRequest,
   deletePublishThumbnail,
-  generateGptPrompt,
   getPublishState,
   publishErrorMessage,
   renderPublishThumbnail,
@@ -204,7 +205,7 @@ export default function Publish({ projectId, projectName, onBack }: {
     setServerChanged(false);
   }
 
-  async function sendRequest(target: "metadata" | "thumbnail", message: string, thumbnailId?: string | null) {
+  async function sendRequest(target: PublishTarget, message: string, thumbnailId?: string | null) {
     try {
       await createPublishRequest(projectId, target, message, thumbnailId);
       ui.info("요청을 남겼습니다. Claude 에이전트가 처리하면 이 화면에 자동으로 반영됩니다.", 6000);
@@ -280,7 +281,14 @@ export default function Publish({ projectId, projectName, onBack }: {
         <button style={styles.backBtn} onClick={onBack}>← 편집기로</button>
         <div style={styles.headerTitle}>유튜브 업로드 준비{projectName ? ` — ${projectName}` : ""}</div>
         {openCount > 0 && (
-          <span style={styles.pendingBadge} title="Claude 에이전트가 아직 처리하지 않은 요청">
+          <span
+            style={styles.pendingBadge}
+            title={`Claude 에이전트가 아직 처리하지 않은 요청 — ${(Object.keys(PUBLISH_TARGET_LABEL) as PublishTarget[])
+              .map((k) => [k, state.requests.filter((r) => r.status === "open" && r.target === k).length] as const)
+              .filter(([, n]) => n > 0)
+              .map(([k, n]) => `${PUBLISH_TARGET_LABEL[k]} ${n}건`)
+              .join(", ")}`}
+          >
             처리 대기 {openCount}건
           </span>
         )}
@@ -381,7 +389,13 @@ export default function Publish({ projectId, projectName, onBack }: {
           )}
 
           {/* ── #441 GPT 썸네일 프롬프트 ── */}
-          <GptPromptPanel projectId={projectId} saved={state.gpt_prompt ?? null} />
+          <GptPromptPanel
+            projectId={projectId}
+            saved={state.gpt_prompt ?? null}
+            requests={state.requests.filter((r) => r.target === "gpt_prompt")}
+            onSend={(m) => sendRequest("gpt_prompt", m)}
+            onCancel={cancelRequest}
+          />
 
           {/* ── 장면 후보 ── */}
           <div style={{ ...styles.panelTitle, marginTop: 20 }}>
@@ -422,10 +436,19 @@ export default function Publish({ projectId, projectName, onBack }: {
   );
 }
 
-/** #441 — GPT(외부 이미지 생성)에 붙여 넣을 썸네일 프롬프트. 서버 템플릿으로 만들고, 고친 값은 자동 저장. */
-function GptPromptPanel({ projectId, saved }: { projectId: string; saved: PublishGptPrompt | null }) {
+/** #441 — GPT(외부 이미지 생성)에 붙여 넣을 썸네일 프롬프트.
+ *  "AI에게 프롬프트 요청" → target=gpt_prompt 요청을 큐에 넣고, 에이전트가 영상 내용을 보고 쓴 결과가
+ *  폴링으로 채워진다. 고친 값은 자동 저장. */
+function GptPromptPanel({ projectId, saved, requests, onSend, onCancel }: {
+  projectId: string;
+  saved: PublishGptPrompt | null;
+  requests: PublishRequest[];
+  onSend: (message: string) => Promise<boolean>;
+  onCancel: (r: PublishRequest) => void;
+}) {
   const [prompt, setPrompt] = useState(saved?.prompt ?? "");
   const [note, setNote] = useState(saved?.style_note ?? "");
+  const [extra, setExtra] = useState("");   // 이번 요청에만 쓰는 추가 지시(저장 안 함)
   // 마지막으로 서버와 맞춘 값 — 편집 여부 판정과 폴링 반영 기준.
   // state 로 두어 저장 직후 "저장 대기" 표시가 바로 갱신되게 하고, ref 는 비동기 콜백용 거울.
   const [base, setBaseState] = useState({ prompt: saved?.prompt ?? "", note: saved?.style_note ?? "" });
@@ -434,55 +457,66 @@ function GptPromptPanel({ projectId, saved }: { projectId: string; saved: Publis
     baseRef.current = b;
     setBaseState(b);
   }, []);
-  const [busy, setBusy] = useState(false);
-  const dirty = prompt !== base.prompt || note !== base.note;
+  const [sending, setSending] = useState(false);
+  const promptDirty = prompt !== base.prompt;
+  const noteDirty = note !== base.note;
+  const dirty = promptDirty || noteDirty;
+  const pending = requests.find((r) => r.status === "open") ?? null;
+  const lastDone = [...requests].reverse().find((r) => r.status === "done") ?? null;
 
-  // 서버 값이 바뀌었고(다른 창 등) 사용자가 손대지 않았으면 반영.
+  // 서버 값이 바뀌었으면(에이전트 저장·다른 창) 사용자가 손대지 않은 필드만 반영.
   useEffect(() => {
     const incoming = { prompt: saved?.prompt ?? "", note: saved?.style_note ?? "" };
     const b = baseRef.current;
-    if (incoming.prompt === b.prompt && incoming.note === b.note) return;
-    if (prompt === b.prompt && note === b.note) {
-      setBase(incoming);
+    const next = { ...b };
+    if (incoming.prompt !== b.prompt && prompt === b.prompt) {
+      next.prompt = incoming.prompt;
       setPrompt(incoming.prompt);
+    }
+    if (incoming.note !== b.note && note === b.note) {
+      next.note = incoming.note;
       setNote(incoming.note);
     }
+    if (next.prompt !== b.prompt || next.note !== b.note) setBase(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [saved?.prompt, saved?.style_note]);
 
-  async function generate() {
-    // 만든 뒤 사용자가 고친 흔적(저장 대기 또는 저장된 수정)이 있으면 덮어쓰기 전에 확인.
-    const edited = prompt !== baseRef.current.prompt || (!!saved && saved.updated_at !== saved.generated_at);
-    if (prompt && edited) {
+  async function requestAi() {
+    if (pending) return;
+    // 아직 저장 안 된 프롬프트 편집이 있으면 AI 결과로 바뀐다는 점을 먼저 확인.
+    if (prompt && promptDirty) {
       const ok = await ui.confirm({
-        title: "프롬프트 새로 만들기",
-        message: "직접 고친 프롬프트를 새로 만든 내용으로 바꿀까요?",
-        confirmLabel: "새로 만들기",
+        title: "AI에게 프롬프트 요청",
+        message: "AI가 작성을 마치면 직접 고친 프롬프트가 새 내용으로 바뀝니다. 요청할까요?",
+        confirmLabel: "요청",
       });
       if (!ok) return;
     }
-    setBusy(true);
-    try {
-      const gp = await generateGptPrompt(projectId, note);
-      setBase({ prompt: gp.prompt, note: gp.style_note });
-      setPrompt(gp.prompt);
-      setNote(gp.style_note);
-    } catch (e) {
-      ui.error(publishErrorMessage(e));
-    } finally {
-      setBusy(false);
-    }
+    const lines = ["GPT 썸네일 프롬프트를 작성해 주세요."];
+    if (note.trim()) lines.push(`스타일 메모: ${note.trim()}`);
+    if (extra.trim()) lines.push(`추가 지시: ${extra.trim()}`);
+    setSending(true);
+    const ok = await onSend(lines.join("\n"));
+    setSending(false);
+    if (ok) setExtra("");
   }
 
-  // 입력을 멈추고 1.2초 지나면 자동 저장.
+  // 입력을 멈추고 1.2초 지나면 자동 저장 — 바뀐 필드만 보낸다(에이전트가 쓴 프롬프트를 덮지 않게).
   const errRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!dirty || busy) return;
-    const sent = { prompt, note };
+    if (!dirty) return;
+    const sent = { prompt, note, promptDirty, noteDirty };
     const id = window.setTimeout(async () => {
       try {
-        const gp = await updateGptPrompt(projectId, { prompt: sent.prompt, style_note: sent.note });
-        setBase({ prompt: gp.prompt, note: gp.style_note });
+        const gp = await updateGptPrompt(projectId, {
+          ...(sent.promptDirty ? { prompt: sent.prompt } : {}),
+          ...(sent.noteDirty ? { style_note: sent.note } : {}),
+        });
+        const b = baseRef.current;
+        setBase({
+          prompt: sent.promptDirty ? gp.prompt : b.prompt,
+          note: sent.noteDirty ? gp.style_note : b.note,
+        });
         errRef.current = null;
       } catch (e) {
         const msg = publishErrorMessage(e);
@@ -491,7 +525,7 @@ function GptPromptPanel({ projectId, saved }: { projectId: string; saved: Publis
       }
     }, 1200);
     return () => window.clearTimeout(id);
-  }, [projectId, prompt, note, dirty, busy, setBase]);
+  }, [projectId, prompt, note, dirty, promptDirty, noteDirty, setBase]);
 
   return (
     <div style={styles.subPanel}>
@@ -500,29 +534,56 @@ function GptPromptPanel({ projectId, saved }: { projectId: string; saved: Publis
         {saved && saved.width > 0 && (
           <span style={{ fontSize: 12, color: "#666" }}>{saved.width}×{saved.height}</span>
         )}
-        <button style={{ ...styles.smallBtn, marginLeft: "auto" }} disabled={busy} onClick={generate}>
-          {busy ? "만드는 중..." : prompt ? "다시 만들기" : "GPT 프롬프트 만들기"}
+        <button
+          style={{ ...styles.smallBtn, marginLeft: "auto" }}
+          disabled={!!pending || sending}
+          onClick={requestAi}
+          title={pending ? "처리 대기 중인 요청이 있습니다" : "Claude 에이전트가 영상 내용을 보고 프롬프트를 씁니다"}
+        >
+          {pending ? "AI가 작성 중(처리 대기)" : sending ? "요청 중..." : prompt ? "AI에게 다시 요청" : "AI에게 프롬프트 요청"}
         </button>
       </div>
       <div style={{ fontSize: 12, color: "#777", marginBottom: 6 }}>
-        제목·설명·시리즈와 영상 비율로 프롬프트를 만듭니다. 복사해서 ChatGPT 이미지 생성에 붙여 넣으세요.
+        Claude 에이전트가 씬 나레이션·화면 문구·장면 후보를 보고 프롬프트를 씁니다. 복사해서 ChatGPT 이미지 생성에 붙여 넣으세요.
       </div>
       <input
         style={styles.input}
         value={note}
         onChange={(e) => setNote(e.target.value)}
-        placeholder="스타일 메모(선택) — 예: 이전 편처럼 노란 글씨, 어두운 배경, 손그림 느낌"
+        placeholder="스타일 메모(선택, 저장됨) — 예: 이전 편처럼 노란 글씨, 어두운 배경, 손그림 느낌"
       />
+      <input
+        style={{ ...styles.input, marginTop: 6 }}
+        value={extra}
+        onChange={(e) => setExtra(e.target.value)}
+        placeholder="이번 요청 추가 지시(선택) — 예: 3번 씬 장면 중심으로, 문구는 '이게 된다고?'"
+      />
+      {pending && (
+        <div style={{ ...styles.waitingMsg, marginTop: 8 }}>
+          AI가 작성 중(처리 대기)... Claude 에게 "업로드 준비 요청 처리해줘"라고 말하면 시작됩니다.
+          <button style={styles.tinyBtn} onClick={() => onCancel(pending)}>취소</button>
+        </div>
+      )}
+      {!pending && lastDone?.resolution_note && (
+        <div style={{ ...styles.agentMsg, marginTop: 8 }}>
+          {lastDone.resolution_note}
+          <div style={styles.msgTime}>
+            {lastDone.resolved_by === "user" ? "직접 완료 처리" : "Claude"} · {fmtTime(lastDone.resolved_at)}
+          </div>
+        </div>
+      )}
       <label style={styles.label}>
         프롬프트
         {dirty && <span style={{ color: "#888", fontWeight: 400, marginLeft: 6 }}>저장 대기</span>}
+        {pending && <span style={{ color: "#fbbf24", fontWeight: 400, marginLeft: 6 }}>AI 작성 중에는 편집할 수 없습니다</span>}
         <button style={styles.copyBtn} disabled={!prompt} onClick={() => copyText(prompt, "프롬프트를")}>복사</button>
       </label>
       <textarea
-        style={{ ...styles.input, minHeight: 200, resize: "vertical", fontSize: 13 }}
+        style={{ ...styles.input, minHeight: 200, resize: "vertical", fontSize: 13, ...(pending ? { opacity: 0.6 } : {}) }}
         value={prompt}
-        onChange={(e) => setPrompt(e.target.value)}
-        placeholder="'GPT 프롬프트 만들기'를 누르면 여기에 채워집니다. 직접 고쳐도 됩니다."
+        readOnly={!!pending}
+        onChange={(e) => { if (!pending) setPrompt(e.target.value); }}
+        placeholder="'AI에게 프롬프트 요청'을 누르면 작성이 끝난 뒤 여기에 채워집니다. 직접 고쳐도 됩니다."
       />
     </div>
   );

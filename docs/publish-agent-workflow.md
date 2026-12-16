@@ -7,8 +7,10 @@ Claude Code 에이전트가 아래 순서로 처리한다. 모든 경로는 `htt
 
 - 어느 프로젝트에 요청이 있는지: `GET /api/publish/pending`
 - 프로젝트별 작업 + 문맥: `GET /api/projects/{pid}/publish/agent-queue`
-  - `tasks[]`: open 요청. `target`(metadata|thumbnail), `thumbnail_id`(없으면 "새 썸네일"), `message`,
+  - `tasks[]`: open 요청. `target`(metadata|thumbnail|gpt_prompt), `thumbnail_id`(없으면 "새 썸네일"), `message`,
     같은 대상의 이전 대화 `history`, `patch_url`/`render_url`/`resolve_url`.
+  - `target=gpt_prompt`: task `note`(크기 `size` 포함)대로 ChatGPT 이미지 생성용 썸네일 프롬프트를 한국어로 써서
+    `PATCH /api/projects/{pid}/publish/gpt-prompt` `{"prompt": "...", "updated_by": "agent"}` 로 저장한 뒤 resolve 한다.
   - `context`: 씬 제목·나레이션 요약, `scene_index_path`(장면 설명 데이터, 있으면 읽는다),
     `final_video`, 현재 `metadata`·`metadata_limits`, `thumbnails`(layout·image_url·image_path·render_error),
     `frames`(썸네일 재료 — `source: "frame:<id>"`, `path` 로 직접 볼 수 있음), `layout_schema`, `api`.

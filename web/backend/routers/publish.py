@@ -343,12 +343,13 @@ def render_thumbnail(project_id: str, thumbnail_id: str) -> PublishThumbnail:
         return t
 
 
-# ── #441 GPT 썸네일 프롬프트 (서버 템플릿, 외부 LLM 호출 없음) ───────────────
+# ── #441 GPT 썸네일 프롬프트 (에이전트 작성, 백엔드는 LLM 을 부르지 않음) ─────
+# 사용자가 target=gpt_prompt 요청을 남기면 에이전트가 영상 내용을 보고 프롬프트를 써서
+# PATCH /publish/gpt-prompt (updated_by:'agent') 로 저장한 뒤 resolve 한다.
+# (이전의 서버 템플릿 생성 POST /publish/gpt-prompt 는 엉뚱한 결과 때문에 제거)
 
 GPT_PROMPT_MAX = 8000
 STYLE_NOTE_MAX = 1000
-_HEADLINE_MAX = 14            # 썸네일에 넣을 한글 문구 최대 글자 수(공백 포함)
-_DESC_GIST_MAX = 200
 
 
 def _thumb_size(project) -> tuple[int, int, str]:
@@ -361,94 +362,11 @@ def _thumb_size(project) -> tuple[int, int, str]:
     return 1280, 720, "16:9 가로(롱폼)"
 
 
-def _headline(title: str) -> str:
-    """제목에서 썸네일용 짧은 문구를 뽑는다. 구분자 앞부분 → 길면 어절 단위로 자른다."""
-    s = " ".join(title.split())
-    for sep in (" | ", "|", " - ", " — ", ":", "(", "[", "#"):
-        head = s.split(sep, 1)[0].strip()
-        if head:
-            s = head
-    if len(s) <= _HEADLINE_MAX:
-        return s
-    out = ""
-    for word in s.split(" "):
-        cand = f"{out} {word}".strip()
-        if len(cand) > _HEADLINE_MAX:
-            break
-        out = cand
-    return out or s[:_HEADLINE_MAX]
-
-
-def _description_gist(desc: str) -> str:
-    """설명의 첫 문단 요지(해시태그·링크·타임스탬프 줄 제외)."""
-    lines: list[str] = []
-    for raw in desc.splitlines():
-        line = raw.strip()
-        if not line:
-            if lines:
-                break
-            continue
-        if line.startswith("#") or "http://" in line or "https://" in line or (line[:1].isdigit() and ":" in line[:6]):
-            continue
-        lines.append(line)
-    gist = " ".join(lines)
-    return gist if len(gist) <= _DESC_GIST_MAX else gist[:_DESC_GIST_MAX].rstrip() + "…"
-
-
-def _build_gpt_prompt(project, md: PublishMetadata, style_note: str) -> tuple[str, int, int]:
-    w, h, ratio = _thumb_size(project)
-    title = md.title.strip() or project.name.strip()
-    series = (project.series or "").strip()
-    gist = _description_gist(md.description or "")
-    headline = _headline(title) or project.name.strip()
-
-    topic = [f"- 영상 제목: {title}"]
-    if series:
-        topic.append(f"- 시리즈: {series}")
-    if gist:
-        topic.append(f"- 내용 요지: {gist}")
-    elif not md.title.strip():
-        topic.append(f"- 내용 요지: '{project.name}'" + (f" ({series} 시리즈)" if series else "") + " 영상")
-
-    parts = [
-        "유튜브 썸네일 이미지를 한 장 만들어 주세요.",
-        "",
-        "[영상 정보]",
-        *topic,
-        "",
-        "[크기]",
-        f"- {w}x{h} 픽셀, {ratio} 비율. 화면을 꽉 채우고 여백 테두리를 두지 마세요.",
-        "",
-        "[넣을 문구]",
-        f"- 한글 문구 \"{headline}\" 한 줄만 크게 넣어 주세요.",
-        "- 굵은 고딕 계열, 두꺼운 외곽선이나 그림자로 작은 화면에서도 읽히게 해 주세요. 맞춤법을 정확히 지켜 주세요.",
-        "",
-        "[분위기·스타일]",
-        "- 영상 내용을 한눈에 보여 주는 장면 하나를 중심 피사체로 크게 배치하세요.",
-        "- 밝고 선명한 색감, 높은 대비, 사진처럼 사실적인 질감.",
-        "- 문구와 피사체가 겹치지 않게 구도를 잡고, 오른쪽 아래 구석은 영상 길이 표시에 가려지므로 비워 두세요.",
-    ]
-    note = style_note.strip()
-    if note:
-        parts += ["", "[스타일 메모 — 우선 반영]", *[f"- {ln.strip()}" for ln in note.splitlines() if ln.strip()]]
-    parts += [
-        "",
-        "[넣지 말 것]",
-        "- 로고, 워터마크, 서명, 채널 이름",
-        "- 위 문구 외의 글자, 특히 작은 글자를 여러 개 넣는 것",
-        "- 영어 문구, 깨진 한글, 의미 없는 기호",
-        "- 실존 인물의 얼굴이나 상표",
-    ]
-    return "\n".join(parts), w, h
-
-
-class GenerateGptPromptRequest(BaseModel):
-    style_note: Optional[str] = None   # 생략하면 저장된 메모를 그대로 쓴다
-
-
 class UpdateGptPromptRequest(BaseModel):
     prompt: Optional[str] = None
     style_note: Optional[str] = None
+    # agent 가 프롬프트를 저장하면 크기(width·height)와 generated_at 을 함께 갱신한다.
+    updated_by: Literal["user", "agent"] = "user"
 
 
 def _check_lengths(prompt: Optional[str], note: Optional[str]) -> None:
@@ -458,32 +376,22 @@ def _check_lengths(prompt: Optional[str], note: Optional[str]) -> None:
         raise HTTPException(400, f"스타일 메모는 {STYLE_NOTE_MAX}자를 넘을 수 없습니다")
 
 
-@router.post("/{project_id}/publish/gpt-prompt")
-def generate_gpt_prompt(project_id: str, req: GenerateGptPromptRequest) -> PublishGptPrompt:
-    """메타데이터·시리즈·영상 비율로 GPT 썸네일 프롬프트를 만들어 저장한다(기존 프롬프트는 덮어씀)."""
-    _check_lengths(None, req.style_note)
-    p = _project(project_id)
-    with _Mutate(project_id) as st:
-        gp = st.gpt_prompt or PublishGptPrompt()
-        if req.style_note is not None:
-            gp.style_note = req.style_note
-        gp.prompt, gp.width, gp.height = _build_gpt_prompt(p, st.metadata, gp.style_note)
-        gp.generated_at = gp.updated_at = _now()
-        st.gpt_prompt = gp
-        return gp
-
-
 @router.patch("/{project_id}/publish/gpt-prompt")
 def update_gpt_prompt(project_id: str, req: UpdateGptPromptRequest) -> PublishGptPrompt:
-    """사용자가 고친 프롬프트·메모 저장. 생략한 필드는 유지."""
+    """프롬프트·메모 저장(사용자 편집 / 에이전트 작성 결과). 생략한 필드는 유지."""
     _check_lengths(req.prompt, req.style_note)
+    size = _thumb_size(_project(project_id)) if req.updated_by == "agent" and req.prompt is not None else None
     with _Mutate(project_id) as st:
         gp = st.gpt_prompt or PublishGptPrompt()
+        now = _now()
         if req.prompt is not None:
             gp.prompt = req.prompt
         if req.style_note is not None:
-            gp.style_note = req.style_note   # 입력 중 끝 공백 유지(프롬프트 생성 시에만 strip)
-        gp.updated_at = _now()
+            gp.style_note = req.style_note   # 입력 중 끝 공백 유지
+        if size is not None:
+            gp.width, gp.height = size[0], size[1]
+            gp.generated_at = now
+        gp.updated_at = now
         st.gpt_prompt = gp
         return gp
 
@@ -658,7 +566,7 @@ def delete_frame(project_id: str, frame_id: str) -> dict:
 # ── 대화형 요청 (사용자 → 에이전트) ────────────────────────────────────────
 
 class CreatePublishRequest(BaseModel):
-    target: Literal["metadata", "thumbnail"]
+    target: Literal["metadata", "thumbnail", "gpt_prompt"]
     thumbnail_id: Optional[str] = None
     message: str
 
@@ -679,6 +587,8 @@ def create_request(project_id: str, req: CreatePublishRequest) -> PublishRequest
     with _Mutate(project_id) as st:
         if req.target == "thumbnail" and req.thumbnail_id:
             _find_thumb(st, req.thumbnail_id)
+        if req.target == "gpt_prompt" and any(x.target == "gpt_prompt" and x.status == "open" for x in st.requests):
+            raise HTTPException(409, "이미 처리 대기 중인 GPT 프롬프트 요청이 있습니다")
         r = PublishRequest(
             id=uuid.uuid4().hex, target=req.target,
             thumbnail_id=req.thumbnail_id if req.target == "thumbnail" else None,
@@ -730,6 +640,7 @@ def _api_paths(project_id: str) -> dict:
         "patch_thumbnail": f"PATCH {base}/thumbnails/{{thumbnail_id}}  body: {{label?, layout?}}",
         "render_thumbnail": f"POST {base}/thumbnails/{{thumbnail_id}}/render  → image_url / render_error",
         "capture_frames": f"POST {base}/frames  body: {{items:[{{scene_id, offset_sec?}} | {{file, time_sec}} | {{final_time_sec}}]}}",
+        "patch_gpt_prompt": f"PATCH {base}/gpt-prompt  body: {{prompt, updated_by:'agent'}}  (최대 {GPT_PROMPT_MAX}자)",
         "resolve": f"POST {base}/requests/{{request_id}}/resolve  body: {{resolution_note, resolved_by:'agent'}}",
     }
 
@@ -747,7 +658,9 @@ def agent_queue(project_id: str) -> dict:
     base = f"/api/projects/{project_id}/publish"
 
     def _same_target(a: PublishRequest, b: PublishRequest) -> bool:
-        return a.target == b.target and (a.target == "metadata" or a.thumbnail_id == b.thumbnail_id)
+        return a.target == b.target and (a.target != "thumbnail" or a.thumbnail_id == b.thumbnail_id)
+
+    tw, th, tratio = _thumb_size(p)
 
     tasks = []
     for r in st.requests:
@@ -775,6 +688,22 @@ def agent_queue(project_id: str) -> dict:
             else:
                 task["note"] = (f"thumbnail_id 가 없다 = 새 썸네일 요청. POST {base}/thumbnails 로 만든 뒤 "
                                 f"render 하라 (현재 {len(st.thumbnails)}/{MAX_THUMBNAILS}개).")
+        elif r.target == "gpt_prompt":
+            task["patch_url"] = f"{base}/gpt-prompt"
+            task["size"] = {"width": tw, "height": th, "ratio": tratio}
+            task["note"] = (
+                "ChatGPT 이미지 생성에 붙여 넣을 유튜브 썸네일 프롬프트를 한국어로 작성하라. "
+                "context.scenes 의 narration·screen_texts(화면 문구), scene_index_path(장면 설명 데이터), "
+                "context.frames(장면 후보 이미지 path)를 직접 보고 영상 내용에 맞는 장면·피사체를 고를 것. "
+                "message 의 스타일 메모·추가 지시를 우선 반영할 것. "
+                f"프롬프트에 반드시 포함: (1) 크기 {tw}x{th} 픽셀, {tratio} 비율, 여백 테두리 없이 꽉 채움 "
+                "(2) 넣을 한글 문구(짧게 1~2줄, 정확한 맞춤법, 굵은 글씨·외곽선으로 작은 화면에서도 읽히게) "
+                "(3) 금지 사항(로고·워터마크·채널 이름, 지정 문구 외 글자, 깨진 한글·영어 문구, 실존 인물 얼굴·상표, "
+                "오른쪽 아래 영상 길이 표시 영역에 중요한 요소 배치). "
+                f"작성 후 PATCH {base}/gpt-prompt body: {{prompt, updated_by:'agent'}} 로 저장하고"
+                f"(최대 {GPT_PROMPT_MAX}자, style_note 는 건드리지 말 것), resolve_url 로 resolve 하라"
+                "(resolution_note 에 어떤 장면·문구로 썼는지 한두 문장)."
+            )
         else:
             task["patch_url"] = f"{base}/metadata"
         tasks.append(task)
@@ -792,6 +721,8 @@ def agent_queue(project_id: str) -> dict:
             "narration": narr if len(narr) <= _NARRATION_SNIPPET else narr[:_NARRATION_SNIPPET] + "…",
             "duration_hint_sec": s.duration_hint_sec,
             "footage_file": Path(media[0]).name if media else None,
+            # 화면 문구(텍스트 오버레이) — GPT 프롬프트 작성 등에서 영상 내용 파악용
+            "screen_texts": [t.text.strip() for t in (s.text_overlays or []) if (t.text or "").strip()],
         })
 
     return {
@@ -827,6 +758,7 @@ def agent_queue(project_id: str) -> dict:
                 for t in st.thumbnails
             ],
             "max_thumbnails": MAX_THUMBNAILS,
+            "gpt_prompt": st.gpt_prompt.model_dump() if st.gpt_prompt else None,
             "frames": [
                 {"frame_id": f.id, "source": f"frame:{f.id}", "path": f.path, "url": f.url,
                  "scene_id": f.scene_id, "source_file": f.source_file, "time_sec": f.time_sec}

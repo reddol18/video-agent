@@ -851,7 +851,8 @@ class PublishFrame(BaseModel):
 class PublishRequest(BaseModel):
     """사용자 → 에이전트 요청 1건 (대화 1턴)."""
     id: str
-    target: Literal["metadata", "thumbnail"]
+    # gpt_prompt(#441 후속) — 에이전트가 GPT 썸네일 프롬프트를 써서 PATCH /publish/gpt-prompt 로 저장.
+    target: Literal["metadata", "thumbnail", "gpt_prompt"]
     # target=thumbnail 일 때 대상 슬롯. None 이면 "새 썸네일을 만들어 달라" 는 뜻.
     thumbnail_id: Optional[str] = None
     message: str
@@ -920,7 +921,7 @@ class YoutubeUploadRecord(BaseModel):
 
 
 class PublishGptPrompt(BaseModel):
-    """#441 — 외부 이미지 생성(GPT)용 썸네일 프롬프트. 서버 템플릿으로 만들고 사용자가 고친 값을 저장."""
+    """#441 — 외부 이미지 생성(GPT)용 썸네일 프롬프트. 에이전트가 작성(gpt_prompt 요청)하고 사용자가 고친 값을 저장."""
     prompt: str = ""
     style_note: str = ""                     # 이전 편 스타일 이어 가기 등 선택 메모
     width: int = 1280
