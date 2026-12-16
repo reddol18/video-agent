@@ -162,6 +162,31 @@ def _build_sfx_track_for_overlay(
     return parts, f"[{label}_out]"
 
 
+def beep_mute_intervals(sfx_entries: list[dict] | None) -> list[tuple[float, float]]:
+    """sfx_entries 중 ``beep_mute`` 엔트리의 나레이션 음소거 구간 [(start, end), ...].
+
+    최종 합성과 씬 미리보기(#440)가 같은 규칙을 쓰도록 분리했다.
+    """
+    return [
+        (float(s["abs_start_sec"]), float(s["abs_start_sec"]) + float(s.get("duration_sec") or 0.0))
+        for s in (sfx_entries or [])
+        if s.get("beep_mute") and s.get("abs_start_sec") is not None
+    ]
+
+
+def beep_mute_volume_expr(intervals: list[tuple[float, float]]) -> str:
+    """나레이션 음소거용 ``volume=eval=frame`` 표현식. 구간 안이면 0, 밖이면 1.
+
+    경계에 5ms 램프를 둬 클릭 노이즈를 막는다.
+    """
+    _R = 0.005
+    _terms = [
+        f"between(t,{a:.3f},{b:.3f})*min(1,min((t-{a:.3f}),({b:.3f}-t))/{_R})"
+        for a, b in intervals
+    ]
+    return "1-min(1," + "+".join(_terms) + ")"
+
+
 def run(bgm_path: str | None = None, force: bool = False,
         sfx_entries: list[dict] | None = None, watermark: bool = False,
         progress_frac_cb=None) -> str:
@@ -336,19 +361,9 @@ def run(bgm_path: str | None = None, force: bool = False,
     #   더할 뿐이라 말소리 자체는 그대로 남고, 비프를 키울수록 전체가 시끄러워지기만 한다
     #   (실측: 비프 0.7 → 말보다 3dB 작음 / 2.0 으로 올려도 말 성분은 -24.1dB 로 불변).
     #   진짜 "가리는" 효과는 가려야 할 구간의 나레이션을 지우는 것이다.
-    _beep_mutes = [
-        (float(s["abs_start_sec"]), float(s["abs_start_sec"]) + float(s.get("duration_sec") or 0.0))
-        for s in (sfx_entries or [])
-        if s.get("beep_mute") and s.get("abs_start_sec") is not None
-    ]
+    _beep_mutes = beep_mute_intervals(sfx_entries)
     if _beep_mutes:
-        # 구간 안이면 0, 밖이면 1. 경계에 5ms 램프를 둬 클릭 노이즈를 막는다.
-        _R = 0.005
-        _terms = [
-            f"between(t,{a:.3f},{b:.3f})*min(1,min((t-{a:.3f}),({b:.3f}-t))/{_R})"
-            for a, b in _beep_mutes
-        ]
-        _expr = "1-min(1," + "+".join(_terms) + ")"
+        _expr = beep_mute_volume_expr(_beep_mutes)
         final_filter_parts = [f"[1:a]volume=eval=frame:volume='{_expr}'[narr_vol]"]
         print(f"[beep] 나레이션 음소거 구간 {len(_beep_mutes)}개: "
               + ", ".join(f"{a:.2f}~{b:.2f}s" for a, b in _beep_mutes))

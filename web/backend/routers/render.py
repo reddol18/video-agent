@@ -1620,117 +1620,28 @@ def _do_render_inner(project_id: str, task_id: str, skip_subtitle: bool = False,
                 }
                 footage_dir_path = Path(p2.footage_dir) if (p2 and p2.footage_dir) else None
 
-                def _resolve_sfx(asset_id: str) -> str | None:
-                    """sfx_asset_id를 파일 경로로 변환. 자산 없거나 파일 부재 시 None.
+                # #440 — 씬 단위 SFX 수집 규칙(오버레이 SFX·씬 SFX·삐 소리)은 씬 미리보기와
+                # 공유하기 위해 src/sfx_entries.py 로 옮겼다. 동작은 옮기기 전과 같다.
+                from src.sfx_entries import (
+                    resolve_sfx_path as _resolve_sfx_path,
+                    collect_scene_sfx_entries as _collect_scene_sfx,
+                )
 
-                    두 가지 ID 체계를 지원한다.
-                    1) ``"preset:{preset_key}"`` — 앱 내장 기본 효과음 프리셋(#418).
-                       footage_dir 와 무관하게 절대 경로로 해석된다.
-                    2) studio_assets 의 ``asset_id``(uuid) — 기존 동작.
-                       footage_dir 가 없거나 audio 타입이 아니면 None.
-                    """
-                    if not asset_id:
-                        return None
-                    # 1) SFX 프리셋 분기 — footage_dir 의존성 없음.
-                    if asset_id.startswith("preset:"):
-                        from src.sfx_presets import get_preset_file_path
-                        preset_key = asset_id[len("preset:"):]
-                        path = get_preset_file_path(preset_key)
-                        if not path:
-                            return None
-                        return path if Path(path).exists() else None
-                    # 2) 기존 studio_assets 해석.
-                    if not footage_dir_path:
-                        return None
-                    a = asset_by_id.get(asset_id)
-                    if not a or a.asset_type != "audio":
-                        return None
-                    src = footage_dir_path / a.filename
-                    return str(src) if src.exists() else None
+                def _resolve_sfx(asset_id: str) -> str | None:
+                    return _resolve_sfx_path(asset_id, asset_by_id, footage_dir_path)
 
                 for scene in (p2.scenes if p2 else []):
                     if scene.scene_id not in scene_start_map:
                         continue
                     scene_abs_start = scene_start_map[scene.scene_id]
                     scene_abs_end = scene_end_map.get(scene.scene_id)
-
-                    def _max_dur(abs_start: float) -> float | None:
-                        """씬 끝까지 남은 길이. 씬 끝을 모르면 None(자르지 않음)."""
-                        if scene_abs_end is None:
-                            return None
-                        return max(0.05, scene_abs_end - abs_start)
-
-                    def _collect(ovs):
-                        for ov in ovs or []:
-                            asset_id = getattr(ov, "sfx_asset_id", None)
-                            if not asset_id:
-                                continue
-                            path = _resolve_sfx(asset_id)
-                            if not path:
-                                continue
-                            vol = float(getattr(ov, "sfx_volume", 0.7) or 0.7)
-                            ov_start = float(getattr(ov, "start_sec", 0.0) or 0.0)
-                            sfx_entries.append({
-                                "abs_start_sec": scene_abs_start + ov_start,
-                                "path": path,
-                                "volume": max(0.0, min(1.0, vol)),
-                                "max_duration_sec": _max_dur(scene_abs_start + ov_start),
-                            })
-
-                    _collect(getattr(scene, "text_overlays", None))
-                    _collect(getattr(scene, "shape_overlays", None))
-                    _collect(getattr(scene, "graphic_overlays", None))
-                    _collect(getattr(scene, "image_overlays", None))
-
-                    # 씬 본체 SFX — 트리거 시각 = 씬 시작 + sfx_offset_sec.
-                    scene_sfx_id = getattr(scene, "sfx_asset_id", None)
-                    if scene_sfx_id:
-                        scene_sfx_path = _resolve_sfx(scene_sfx_id)
-                        if scene_sfx_path:
-                            scene_sfx_vol = float(getattr(scene, "sfx_volume", 0.7) or 0.7)
-                            scene_sfx_offset = float(getattr(scene, "sfx_offset_sec", 0.0) or 0.0)
-                            sfx_entries.append({
-                                "abs_start_sec": scene_abs_start + scene_sfx_offset,
-                                "path": scene_sfx_path,
-                                "volume": max(0.0, min(1.0, scene_sfx_vol)),
-                                "max_duration_sec": _max_dur(scene_abs_start + scene_sfx_offset),
-                            })
-
-                    # "삐 소리" 씬 단위 자동 효과 — 마지막 활성 TTS segment 끝에 이어붙임.
-                    # 비프 시작 시각 계산은 순수 함수(compute_beep_start_sec)에 위임하고,
-                    # 비프음 WAV 는 ffmpeg sine 으로 생성해 기존 SFX 트랙 경로로 믹싱한다.
-                    if getattr(scene, "beep_on_narration_end", False):
-                        from src.beep_effect import (
-                            compute_beep_start_sec as _compute_beep_start,
-                            ensure_beep_wav as _ensure_beep_wav,
-                            DEFAULT_BEEP_DURATION_SEC as _BEEP_DUR,
-                            DEFAULT_BEEP_FREQ_HZ as _BEEP_FREQ,
-                        )
-                        # 비프 기준점 = 나레이션 WAV 의 실제 배치 시각(narr_start_map).
-                        # 없으면 timeline 씬 시작(scene_abs_start) 폴백.
-                        beep_base = narr_start_map.get(scene.scene_id, scene_abs_start)
-                        # 비프 길이만큼 앞당겨 시작 → 나레이션 끝과 비프 끝이 함께 떨어진다.
-                        beep_start = _compute_beep_start(scene, beep_base, _BEEP_DUR)
-                        if beep_start is not None:
-                            beep_wav = _ensure_beep_wav(
-                                narr_dir / f"_beep_{_BEEP_FREQ}_{int(_BEEP_DUR * 1000)}ms.wav",
-                                freq_hz=_BEEP_FREQ,
-                                duration_sec=_BEEP_DUR,
-                            )
-                            if beep_wav is not None:
-                                beep_vol = float(getattr(scene, "beep_volume", 0.7) or 0.7)
-                                sfx_entries.append({
-                                    "abs_start_sec": beep_start,
-                                    "path": str(beep_wav),
-                                    "volume": max(0.0, min(1.0, beep_vol)),
-                                    # 비프는 나레이션 끝에 겹쳐 나므로 TTS 더킹 제외
-                                    # (더킹하면 정작 가려야 할 구간에서 비프가 작아진다).
-                                    "no_duck": True,
-                                    # 이 구간의 나레이션을 음소거해 실제로 "가려지게" 한다.
-                                    # 볼륨만으로는 말소리가 그대로 남아 검열음이 되지 않는다.
-                                    "beep_mute": True,
-                                    "duration_sec": _BEEP_DUR,
-                                })
+                    # 비프 기준점 = 나레이션 WAV 의 실제 배치 시각(narr_start_map).
+                    # 없으면 timeline 씬 시작(scene_abs_start) 폴백.
+                    beep_base = narr_start_map.get(scene.scene_id, scene_abs_start)
+                    sfx_entries.extend(_collect_scene_sfx(
+                        scene, scene_abs_start, scene_abs_end, beep_base,
+                        _resolve_sfx, narr_dir,
+                    ))
         except Exception as sfx_err:
             _log(f"SFX 수집 경고 (무시): {sfx_err}")
             sfx_entries = []

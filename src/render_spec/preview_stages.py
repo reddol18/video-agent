@@ -248,7 +248,8 @@ class SpeedStageKey:
 #   - tts / narration_segments 의 상태 필드(audio_url/status/synced/duration_sec)는
 #     WAV 파일 자체의 file_signature 로 대체 검증하므로 중복.
 #   - subtitle_text / sbv_text 는 SBV 자막 전용 — 미리보기 영상에 그려지지 않는다.
-#   - beep_* / sfx_* 는 POST 미리보기 경로가 합성하지 않는다(최종 렌더 전용).
+#   - beep_* / sfx_* 씬 필드는 여기서 빼고, 실제로 섞이는 SFX 엔트리(시각·볼륨·파일 sig)를
+#     ``FinalStageKey.audio_fx`` 로 따로 넣는다(#440). SFX·삐가 없는 씬은 키가 예전과 같다.
 FINAL_STAGE_IGNORED_SCENE_FIELDS = frozenset({
     "title", "description", "mood", "keywords", "tags", "comments",
     "match", "tts", "subtitle_text", "narration_rev",
@@ -313,9 +314,14 @@ class FinalStageKey:
     dissolve_pad: float
     scene_index: int
     scene_count: int
+    # #440 — 미리보기에 섞는 SFX·삐 엔트리 요약(시각·볼륨·파일 sig 등). 없으면 None 이고
+    # 키에 넣지 않는다 → SFX·삐가 없는 씬은 해시가 예전과 같아 기존 캐시를 그대로 쓴다.
+    audio_fx: dict | None = None
 
     def to_payload(self) -> dict:
         payload = self._base_payload()
+        if self.audio_fx:
+            payload["audio_fx"] = self.audio_fx
         # #438 — 속도(footage_speed/tts_speed)가 1.0 이 아닌 씬은 미리보기 길이 계산 로직이
         # 바뀌었다. 씬 상태가 같아도 옛 결과(나레이션이 잘린 mp4)가 HIT 되지 않도록 로직
         # 리비전을 키에 넣는다. 속도 1.0 씬은 결과가 같으므로 키를 바꾸지 않는다(캐시 유지).

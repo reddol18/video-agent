@@ -3032,6 +3032,76 @@ def _scene_preview_render_gated(
         raise HTTPException(503, "미리보기 생성이 혼잡합니다. 잠시 후 다시 시도해 주세요")
 
 
+def _mix_preview_sfx(
+    video_path: str,
+    sfx_entries: list[dict],
+    duck_intervals: list[tuple[float, float]],
+    video_dur: float,
+) -> bool:
+    """씬 미리보기 mp4 의 오디오에 SFX 엔트리를 섞는다(in-place). 성공 시 True (#440).
+
+    SFX 트랙 배치·볼륨·TTS 더킹·씬 끝 자르기는 최종 합성과 같은
+    ``final_composer._build_sfx_track_for_overlay`` 로 만든다. ``no_duck`` 엔트리(삐 소리)는
+    최종 합성과 같이 더킹하지 않는다. 미리보기에 오디오가 없으면(TTS 미생성 이미지 씬 등)
+    무음 위에 SFX 만 얹는다. 영상은 재인코딩하지 않는다(-c:v copy).
+    """
+    import tempfile as _tf_sfx
+    from src.final_composer import _build_sfx_track_for_overlay
+
+    has_audio = _probe_has_audio(video_path)
+    inputs: list[str] = ["-i", video_path]
+    parts: list[str] = []
+    if has_audio:
+        parts.append(f"[0:a]apad=whole_dur={video_dur:.3f}[base]")
+        idx = 1
+    else:
+        inputs += ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
+        parts.append(f"[1:a]atrim=duration={video_dur:.3f}[base]")
+        idx = 2
+    labels = "[base]"
+    count = 1
+    for i, sfx in enumerate(sfx_entries):
+        sfx_path = sfx.get("path", "")
+        if not sfx_path or not Path(sfx_path).exists():
+            continue
+        inputs += ["-i", sfx_path]
+        p_parts, label = _build_sfx_track_for_overlay(
+            abs_start_sec=float(sfx.get("abs_start_sec", 0.0)),
+            sfx_path=sfx_path,
+            sfx_volume=float(sfx.get("volume", 0.7)),
+            ducks=[] if sfx.get("no_duck") else duck_intervals,
+            input_idx=idx,
+            label=f"sfx{i}",
+            max_duration_sec=sfx.get("max_duration_sec"),
+        )
+        parts.extend(p_parts)
+        labels += label
+        count += 1
+        idx += 1
+    if count == 1:
+        return False
+    parts.append(f"{labels}amix=inputs={count}:normalize=0:duration=first[aout]")
+
+    out_fd, out_path = _tf_sfx.mkstemp(suffix=".mp4", prefix="vag_sfx_")
+    os.close(out_fd)
+    r = subprocess.run(
+        [ffmpeg_bin(), "-y", *inputs,
+         "-filter_complex", ";".join(parts),
+         "-map", "0:v:0", "-map", "[aout]",
+         "-c:v", "copy", "-c:a", "aac",
+         "-t", f"{video_dur:.3f}",
+         "-movflags", "+faststart",
+         out_path],
+        capture_output=True,
+    )
+    if r.returncode == 0 and Path(out_path).exists() and Path(out_path).stat().st_size > 0:
+        os.replace(out_path, video_path)
+        return True
+    Path(out_path).unlink(missing_ok=True)
+    print(f"[preview-render] SFX 믹스 ffmpeg 실패: {r.stderr.decode(errors='replace')[-300:]}", flush=True)
+    return False
+
+
 def _scene_preview_render_impl(
     project_id: str,
     scene_id: int,
@@ -3168,6 +3238,26 @@ def _scene_preview_render_impl(
     _bg_norm = _normalize_bg_color(getattr(p, "bg_color", "black"))
     _project_cache_dir = store.get_cache_dir(project_id)
 
+    # #440 — 씬의 오버레이 SFX·씬 SFX·삐 소리를 최종 렌더와 같은 함수로 수집한다.
+    # 미리보기는 씬 시작 = 0, 나레이션 시작 = 0 인 로컬 타임라인이다.
+    # 여기서는 캐시 키용으로 씬 끝(자르기) 없이 모으고, 실제 믹스 때 영상 길이로 다시 모은다.
+    # SFX·삐가 없는 씬은 빈 리스트 → 아래 오디오 처리·캐시 키 모두 기존과 같다.
+    _sfx_asset_by_id = {_a.asset_id: _a for _a in (p.studio_assets or [])}
+
+    def _collect_preview_sfx(scene_end: float | None) -> list[dict]:
+        from src.sfx_entries import resolve_sfx_path, collect_scene_sfx_entries
+        return collect_scene_sfx_entries(
+            scene, 0.0, scene_end, 0.0,
+            lambda _aid: resolve_sfx_path(_aid, _sfx_asset_by_id, footage_dir),
+            narration_dir,
+        )
+
+    try:
+        _preview_sfx_entries = _collect_preview_sfx(None)
+    except Exception as _sfx_err:
+        print(f"[preview-render] SFX 수집 실패(무시) scene={scene_id}: {_sfx_err}", flush=True)
+        _preview_sfx_entries = []
+
     _final_hash: str | None = None
     try:
         # narration WAV 시그니처 — TTS 재생성/외부 교체 감지.
@@ -3192,6 +3282,24 @@ def _scene_preview_render_impl(
                     _stages.file_signature(footage_dir / _fn) if _fn else {"missing": True}
                 )
 
+        # #440 — 섞이는 SFX·삐 엔트리 요약. 비어 있으면 None(키 미포함 → 기존 해시 유지).
+        _audio_fx: dict | None = None
+        if _preview_sfx_entries:
+            _audio_fx = {
+                "rev": 440,
+                "entries": [
+                    {
+                        "t": round(float(_e["abs_start_sec"]), 4),
+                        "v": round(float(_e["volume"]), 4),
+                        "sig": _stages.file_signature(_e["path"]),
+                        "nd": bool(_e.get("no_duck")),
+                        "bm": bool(_e.get("beep_mute")),
+                        "d": _e.get("duration_sec"),
+                    }
+                    for _e in _preview_sfx_entries
+                ],
+            }
+
         _final_key = _stages.FinalStageKey(
             scene_state=scene.model_dump(mode="json"),
             # 원본 + 실제 입력(프록시일 수 있음) 양쪽의 실체를 모두 잡는다.
@@ -3210,6 +3318,7 @@ def _scene_preview_render_impl(
             dissolve_pad=dissolve_pad,
             scene_index=_scene_idx,
             scene_count=len(p.scenes),
+            audio_fx=_audio_fx,
         )
         _final_hash = _final_key.hash()
     except Exception as _fk_err:
@@ -3239,6 +3348,40 @@ def _scene_preview_render_impl(
                 media_type="video/mp4",
                 filename=f"preview_scene_{scene_id:03d}.mp4",
             )
+
+    # #440 — "삐 소리" 구간의 나레이션 음소거. 최종 합성(final_composer)과 같은 구간·표현식을
+    # 나레이션 WAV 에 미리 적용한다(미리보기는 나레이션이 씬 0초에서 시작하므로 시각이 그대로 맞는다).
+    # 원본 오디오(현장음)는 건드리지 않는다 — 최종 합성도 나레이션 트랙만 음소거한다.
+    # beep_mute 엔트리가 없으면 아무것도 하지 않는다(기존 경로 그대로).
+    _beep_muted_wav: Path | None = None
+    if has_tts and _preview_sfx_entries:
+        try:
+            from src.final_composer import (
+                beep_mute_intervals as _beep_mute_intervals,
+                beep_mute_volume_expr as _beep_mute_expr,
+            )
+            _bm_intervals = _beep_mute_intervals(_preview_sfx_entries)
+            if _bm_intervals:
+                _bm_fd, _bm_path = tempfile.mkstemp(suffix=".wav", prefix=f"vag_beepmute_{scene_id:03d}_")
+                import os as _os_bm
+                _os_bm.close(_bm_fd)
+                _rbm = subprocess.run(
+                    [ffmpeg_bin(), "-y", "-i", str(tts_path),
+                     "-af", f"volume=eval=frame:volume='{_beep_mute_expr(_bm_intervals)}'",
+                     "-c:a", "pcm_s16le", _bm_path],
+                    capture_output=True,
+                )
+                if _rbm.returncode == 0 and Path(_bm_path).exists() and Path(_bm_path).stat().st_size > 0:
+                    _beep_muted_wav = Path(_bm_path)
+                    tts_path = _beep_muted_wav
+                else:
+                    Path(_bm_path).unlink(missing_ok=True)
+                    print(f"[preview-render] 삐 구간 음소거 실패(무시) scene={scene_id}", flush=True)
+                    # 음소거 안 된 결과가 audio_fx 키로 캐시되지 않게 이번 결과는 캐시하지 않는다.
+                    _final_hash = None
+        except Exception as _bm_err:
+            print(f"[preview-render] 삐 구간 음소거 오류(무시) scene={scene_id}: {_bm_err}", flush=True)
+            _final_hash = None
 
     # 씬 나누기 — clip_start_sec/clip_end_sec이 지정되어 있으면 footage를 해당 구간으로 자른 임시 파일로 대체.
     # 이후 모든 처리(footage_dur, speed, kenburns 등)는 자른 결과 기준으로 동작.
@@ -3313,6 +3456,9 @@ def _scene_preview_render_impl(
         # #403 — segment 합성용 임시 merged wav 정리.
         if _preview_merged_wav is not None:
             _preview_merged_wav.unlink(missing_ok=True)
+        # #440 — 삐 구간 음소거용 임시 나레이션 wav 정리.
+        if _beep_muted_wav is not None:
+            _beep_muted_wav.unlink(missing_ok=True)
 
     try:
         # 프로젝트 출력 해상도 읽기 (기본값 1920×1080)
@@ -3959,6 +4105,28 @@ def _scene_preview_render_impl(
             except Exception as _eff_e:
                 print(f"[preview] '{category}' 적용 실패: {_eff_e}\n{_tb_eff.format_exc()}", flush=True)
                 Path(eff_path_str).unlink(missing_ok=True)
+
+        # #440 — 오버레이 SFX·씬 SFX·삐 소리를 최종 렌더와 같은 규칙으로 섞는다.
+        # 모든 영상 효과가 끝난 뒤(길이 확정 후) 오디오만 한 번 더 합성한다. 엔트리가 없으면 생략.
+        if _preview_sfx_entries and tmp_path.exists() and tmp_path.stat().st_size > 0:
+            try:
+                _vdur_sfx = _ffprobe_duration(tmp_path_str)
+                if _vdur_sfx and _vdur_sfx > 0:
+                    # 씬 끝(=미리보기 길이)에서 SFX 를 자르도록 영상 길이로 다시 수집.
+                    _sfx_mix_entries = _collect_preview_sfx(_vdur_sfx)
+                    # TTS 더킹 구간 — 최종 합성의 narration_timeline (start_sec, end_sec) 와 같은 뜻.
+                    # 미리보기 나레이션은 0초에 배치된다.
+                    _duck_intervals: list[tuple[float, float]] = []
+                    if has_tts:
+                        _tts_dur_sfx = _ffprobe_duration(str(tts_path))
+                        if _tts_dur_sfx and _tts_dur_sfx > 0:
+                            _duck_intervals.append((0.0, float(_tts_dur_sfx)))
+                    if not _mix_preview_sfx(tmp_path_str, _sfx_mix_entries, _duck_intervals, _vdur_sfx):
+                        # SFX 없는 결과가 SFX 키로 캐시되지 않게 이번 결과는 캐시하지 않는다.
+                        _final_hash = None
+            except Exception as _sfx_mix_err:
+                print(f"[preview-render] SFX 믹스 실패(무시) scene={scene_id}: {_sfx_mix_err}", flush=True)
+                _final_hash = None
 
         # preview-final-cache — 완성된 미리보기를 최종 캐시에 보관.
         #
