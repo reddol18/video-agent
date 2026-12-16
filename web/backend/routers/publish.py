@@ -36,6 +36,7 @@ from .. import state as store  # noqa: E402
 from ..keyed_locks import KeyedLock, LockTimeout  # noqa: E402
 from ..models import (  # noqa: E402
     PublishFrame,
+    PublishGptPrompt,
     PublishMetadata,
     PublishRequest,
     PublishState,
@@ -340,6 +341,151 @@ def render_thumbnail(project_id: str, thumbnail_id: str) -> PublishThumbnail:
         t.render_warnings = list(info["warnings"])
         t.updated_at = now
         return t
+
+
+# ── #441 GPT 썸네일 프롬프트 (서버 템플릿, 외부 LLM 호출 없음) ───────────────
+
+GPT_PROMPT_MAX = 8000
+STYLE_NOTE_MAX = 1000
+_HEADLINE_MAX = 14            # 썸네일에 넣을 한글 문구 최대 글자 수(공백 포함)
+_DESC_GIST_MAX = 200
+
+
+def _thumb_size(project) -> tuple[int, int, str]:
+    """영상 비율에 맞춘 썸네일 크기 → (가로, 세로, 비율 설명)."""
+    w, h = int(project.output_width or 1920), int(project.output_height or 1080)
+    if h > w:
+        return 1080, 1920, "9:16 세로(쇼츠)"
+    if h == w:
+        return 1080, 1080, "1:1 정사각형"
+    return 1280, 720, "16:9 가로(롱폼)"
+
+
+def _headline(title: str) -> str:
+    """제목에서 썸네일용 짧은 문구를 뽑는다. 구분자 앞부분 → 길면 어절 단위로 자른다."""
+    s = " ".join(title.split())
+    for sep in (" | ", "|", " - ", " — ", ":", "(", "[", "#"):
+        head = s.split(sep, 1)[0].strip()
+        if head:
+            s = head
+    if len(s) <= _HEADLINE_MAX:
+        return s
+    out = ""
+    for word in s.split(" "):
+        cand = f"{out} {word}".strip()
+        if len(cand) > _HEADLINE_MAX:
+            break
+        out = cand
+    return out or s[:_HEADLINE_MAX]
+
+
+def _description_gist(desc: str) -> str:
+    """설명의 첫 문단 요지(해시태그·링크·타임스탬프 줄 제외)."""
+    lines: list[str] = []
+    for raw in desc.splitlines():
+        line = raw.strip()
+        if not line:
+            if lines:
+                break
+            continue
+        if line.startswith("#") or "http://" in line or "https://" in line or (line[:1].isdigit() and ":" in line[:6]):
+            continue
+        lines.append(line)
+    gist = " ".join(lines)
+    return gist if len(gist) <= _DESC_GIST_MAX else gist[:_DESC_GIST_MAX].rstrip() + "…"
+
+
+def _build_gpt_prompt(project, md: PublishMetadata, style_note: str) -> tuple[str, int, int]:
+    w, h, ratio = _thumb_size(project)
+    title = md.title.strip() or project.name.strip()
+    series = (project.series or "").strip()
+    gist = _description_gist(md.description or "")
+    headline = _headline(title) or project.name.strip()
+
+    topic = [f"- 영상 제목: {title}"]
+    if series:
+        topic.append(f"- 시리즈: {series}")
+    if gist:
+        topic.append(f"- 내용 요지: {gist}")
+    elif not md.title.strip():
+        topic.append(f"- 내용 요지: '{project.name}'" + (f" ({series} 시리즈)" if series else "") + " 영상")
+
+    parts = [
+        "유튜브 썸네일 이미지를 한 장 만들어 주세요.",
+        "",
+        "[영상 정보]",
+        *topic,
+        "",
+        "[크기]",
+        f"- {w}x{h} 픽셀, {ratio} 비율. 화면을 꽉 채우고 여백 테두리를 두지 마세요.",
+        "",
+        "[넣을 문구]",
+        f"- 한글 문구 \"{headline}\" 한 줄만 크게 넣어 주세요.",
+        "- 굵은 고딕 계열, 두꺼운 외곽선이나 그림자로 작은 화면에서도 읽히게 해 주세요. 맞춤법을 정확히 지켜 주세요.",
+        "",
+        "[분위기·스타일]",
+        "- 영상 내용을 한눈에 보여 주는 장면 하나를 중심 피사체로 크게 배치하세요.",
+        "- 밝고 선명한 색감, 높은 대비, 사진처럼 사실적인 질감.",
+        "- 문구와 피사체가 겹치지 않게 구도를 잡고, 오른쪽 아래 구석은 영상 길이 표시에 가려지므로 비워 두세요.",
+    ]
+    note = style_note.strip()
+    if note:
+        parts += ["", "[스타일 메모 — 우선 반영]", *[f"- {ln.strip()}" for ln in note.splitlines() if ln.strip()]]
+    parts += [
+        "",
+        "[넣지 말 것]",
+        "- 로고, 워터마크, 서명, 채널 이름",
+        "- 위 문구 외의 글자, 특히 작은 글자를 여러 개 넣는 것",
+        "- 영어 문구, 깨진 한글, 의미 없는 기호",
+        "- 실존 인물의 얼굴이나 상표",
+    ]
+    return "\n".join(parts), w, h
+
+
+class GenerateGptPromptRequest(BaseModel):
+    style_note: Optional[str] = None   # 생략하면 저장된 메모를 그대로 쓴다
+
+
+class UpdateGptPromptRequest(BaseModel):
+    prompt: Optional[str] = None
+    style_note: Optional[str] = None
+
+
+def _check_lengths(prompt: Optional[str], note: Optional[str]) -> None:
+    if prompt is not None and len(prompt) > GPT_PROMPT_MAX:
+        raise HTTPException(400, f"프롬프트는 {GPT_PROMPT_MAX}자를 넘을 수 없습니다")
+    if note is not None and len(note) > STYLE_NOTE_MAX:
+        raise HTTPException(400, f"스타일 메모는 {STYLE_NOTE_MAX}자를 넘을 수 없습니다")
+
+
+@router.post("/{project_id}/publish/gpt-prompt")
+def generate_gpt_prompt(project_id: str, req: GenerateGptPromptRequest) -> PublishGptPrompt:
+    """메타데이터·시리즈·영상 비율로 GPT 썸네일 프롬프트를 만들어 저장한다(기존 프롬프트는 덮어씀)."""
+    _check_lengths(None, req.style_note)
+    p = _project(project_id)
+    with _Mutate(project_id) as st:
+        gp = st.gpt_prompt or PublishGptPrompt()
+        if req.style_note is not None:
+            gp.style_note = req.style_note
+        gp.prompt, gp.width, gp.height = _build_gpt_prompt(p, st.metadata, gp.style_note)
+        gp.generated_at = gp.updated_at = _now()
+        st.gpt_prompt = gp
+        return gp
+
+
+@router.patch("/{project_id}/publish/gpt-prompt")
+def update_gpt_prompt(project_id: str, req: UpdateGptPromptRequest) -> PublishGptPrompt:
+    """사용자가 고친 프롬프트·메모 저장. 생략한 필드는 유지."""
+    _check_lengths(req.prompt, req.style_note)
+    with _Mutate(project_id) as st:
+        gp = st.gpt_prompt or PublishGptPrompt()
+        if req.prompt is not None:
+            gp.prompt = req.prompt
+        if req.style_note is not None:
+            gp.style_note = req.style_note   # 입력 중 끝 공백 유지(프롬프트 생성 시에만 strip)
+        gp.updated_at = _now()
+        st.gpt_prompt = gp
+        return gp
 
 
 # ── 프레임 후보 캡처 ────────────────────────────────────────────────────────

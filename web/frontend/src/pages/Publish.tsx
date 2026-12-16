@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ui } from "../store/ui";
 import {
+  type PublishGptPrompt,
   type PublishMetadata,
   type PublishRequest,
   type PublishState,
@@ -14,9 +15,11 @@ import {
   deletePublishFrame,
   deletePublishRequest,
   deletePublishThumbnail,
+  generateGptPrompt,
   getPublishState,
   publishErrorMessage,
   renderPublishThumbnail,
+  updateGptPrompt,
   updatePublishMetadata,
   updatePublishThumbnail,
 } from "../api/publish";
@@ -59,13 +62,40 @@ function fmtTime(iso: string | null): string {
   try { return new Date(iso).toLocaleString("ko-KR"); } catch { return iso; }
 }
 
-async function copyText(text: string, what: string) {
+/** 보안 컨텍스트가 아닌 http(Tailscale 주소 등)용 폴백 — 숨긴 textarea + execCommand('copy'). */
+function legacyCopy(text: string): boolean {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.top = "0";
+  ta.style.left = "-9999px";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
   try {
-    await navigator.clipboard.writeText(text);
-    ui.success(`${what} 복사했습니다`);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    return document.execCommand("copy");
   } catch {
-    ui.error("클립보드 복사에 실패했습니다");
+    return false;
+  } finally {
+    document.body.removeChild(ta);
   }
+}
+
+async function copyText(text: string, what: string) {
+  let ok = false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch {
+      ok = false;
+    }
+  }
+  if (!ok) ok = legacyCopy(text);
+  if (ok) ui.success(`${what} 복사했습니다`);
+  else ui.error("클립보드 복사에 실패했습니다");
 }
 
 export default function Publish({ projectId, projectName, onBack }: {
@@ -350,6 +380,9 @@ export default function Publish({ projectId, projectName, onBack }: {
             </div>
           )}
 
+          {/* ── #441 GPT 썸네일 프롬프트 ── */}
+          <GptPromptPanel projectId={projectId} saved={state.gpt_prompt ?? null} />
+
           {/* ── 장면 후보 ── */}
           <div style={{ ...styles.panelTitle, marginTop: 20 }}>
             장면 후보 ({state.frames.length})
@@ -384,6 +417,112 @@ export default function Publish({ projectId, projectName, onBack }: {
         thumbnails={state.thumbnails}
         refreshKey={`${state.metadata.updated_at}|${state.thumbnails.map((t) => `${t.id}:${t.rendered_at ?? ""}:${t.updated_at}`).join(",")}`}
         onChanged={reload}
+      />
+    </div>
+  );
+}
+
+/** #441 — GPT(외부 이미지 생성)에 붙여 넣을 썸네일 프롬프트. 서버 템플릿으로 만들고, 고친 값은 자동 저장. */
+function GptPromptPanel({ projectId, saved }: { projectId: string; saved: PublishGptPrompt | null }) {
+  const [prompt, setPrompt] = useState(saved?.prompt ?? "");
+  const [note, setNote] = useState(saved?.style_note ?? "");
+  // 마지막으로 서버와 맞춘 값 — 편집 여부 판정과 폴링 반영 기준.
+  // state 로 두어 저장 직후 "저장 대기" 표시가 바로 갱신되게 하고, ref 는 비동기 콜백용 거울.
+  const [base, setBaseState] = useState({ prompt: saved?.prompt ?? "", note: saved?.style_note ?? "" });
+  const baseRef = useRef(base);
+  const setBase = useCallback((b: { prompt: string; note: string }) => {
+    baseRef.current = b;
+    setBaseState(b);
+  }, []);
+  const [busy, setBusy] = useState(false);
+  const dirty = prompt !== base.prompt || note !== base.note;
+
+  // 서버 값이 바뀌었고(다른 창 등) 사용자가 손대지 않았으면 반영.
+  useEffect(() => {
+    const incoming = { prompt: saved?.prompt ?? "", note: saved?.style_note ?? "" };
+    const b = baseRef.current;
+    if (incoming.prompt === b.prompt && incoming.note === b.note) return;
+    if (prompt === b.prompt && note === b.note) {
+      setBase(incoming);
+      setPrompt(incoming.prompt);
+      setNote(incoming.note);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [saved?.prompt, saved?.style_note]);
+
+  async function generate() {
+    // 만든 뒤 사용자가 고친 흔적(저장 대기 또는 저장된 수정)이 있으면 덮어쓰기 전에 확인.
+    const edited = prompt !== baseRef.current.prompt || (!!saved && saved.updated_at !== saved.generated_at);
+    if (prompt && edited) {
+      const ok = await ui.confirm({
+        title: "프롬프트 새로 만들기",
+        message: "직접 고친 프롬프트를 새로 만든 내용으로 바꿀까요?",
+        confirmLabel: "새로 만들기",
+      });
+      if (!ok) return;
+    }
+    setBusy(true);
+    try {
+      const gp = await generateGptPrompt(projectId, note);
+      setBase({ prompt: gp.prompt, note: gp.style_note });
+      setPrompt(gp.prompt);
+      setNote(gp.style_note);
+    } catch (e) {
+      ui.error(publishErrorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // 입력을 멈추고 1.2초 지나면 자동 저장.
+  const errRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!dirty || busy) return;
+    const sent = { prompt, note };
+    const id = window.setTimeout(async () => {
+      try {
+        const gp = await updateGptPrompt(projectId, { prompt: sent.prompt, style_note: sent.note });
+        setBase({ prompt: gp.prompt, note: gp.style_note });
+        errRef.current = null;
+      } catch (e) {
+        const msg = publishErrorMessage(e);
+        if (errRef.current !== msg) ui.error(`프롬프트 자동 저장 실패: ${msg}`);
+        errRef.current = msg;
+      }
+    }, 1200);
+    return () => window.clearTimeout(id);
+  }, [projectId, prompt, note, dirty, busy, setBase]);
+
+  return (
+    <div style={styles.subPanel}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+        <span style={{ fontSize: 13, color: "#ccc" }}>GPT 프롬프트</span>
+        {saved && saved.width > 0 && (
+          <span style={{ fontSize: 12, color: "#666" }}>{saved.width}×{saved.height}</span>
+        )}
+        <button style={{ ...styles.smallBtn, marginLeft: "auto" }} disabled={busy} onClick={generate}>
+          {busy ? "만드는 중..." : prompt ? "다시 만들기" : "GPT 프롬프트 만들기"}
+        </button>
+      </div>
+      <div style={{ fontSize: 12, color: "#777", marginBottom: 6 }}>
+        제목·설명·시리즈와 영상 비율로 프롬프트를 만듭니다. 복사해서 ChatGPT 이미지 생성에 붙여 넣으세요.
+      </div>
+      <input
+        style={styles.input}
+        value={note}
+        onChange={(e) => setNote(e.target.value)}
+        placeholder="스타일 메모(선택) — 예: 이전 편처럼 노란 글씨, 어두운 배경, 손그림 느낌"
+      />
+      <label style={styles.label}>
+        프롬프트
+        {dirty && <span style={{ color: "#888", fontWeight: 400, marginLeft: 6 }}>저장 대기</span>}
+        <button style={styles.copyBtn} disabled={!prompt} onClick={() => copyText(prompt, "프롬프트를")}>복사</button>
+      </label>
+      <textarea
+        style={{ ...styles.input, minHeight: 200, resize: "vertical", fontSize: 13 }}
+        value={prompt}
+        onChange={(e) => setPrompt(e.target.value)}
+        placeholder="'GPT 프롬프트 만들기'를 누르면 여기에 채워집니다. 직접 고쳐도 됩니다."
       />
     </div>
   );

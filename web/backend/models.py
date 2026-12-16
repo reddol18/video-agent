@@ -919,11 +919,23 @@ class YoutubeUploadRecord(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class PublishGptPrompt(BaseModel):
+    """#441 — 외부 이미지 생성(GPT)용 썸네일 프롬프트. 서버 템플릿으로 만들고 사용자가 고친 값을 저장."""
+    prompt: str = ""
+    style_note: str = ""                     # 이전 편 스타일 이어 가기 등 선택 메모
+    width: int = 1280
+    height: int = 720
+    generated_at: str = ""
+    updated_at: str = ""
+
+
 class PublishState(BaseModel):
     metadata: PublishMetadata = Field(default_factory=PublishMetadata)
     thumbnails: list[PublishThumbnail] = Field(default_factory=list)
     frames: list[PublishFrame] = Field(default_factory=list)
     requests: list[PublishRequest] = Field(default_factory=list)
+    # #441 — 마지막 GPT 썸네일 프롬프트와 스타일 메모. None 이면 아직 안 만듦(회귀 안전).
+    gpt_prompt: Optional[PublishGptPrompt] = None
     # #436 — 이 프로젝트의 업로드 옵션(None 이면 시리즈 기본값 → 전역 기본값으로 채운다).
     youtube_options: Optional[YoutubeUploadOptions] = None
     youtube_thumbnail_id: Optional[str] = None   # 업로드에 쓸 썸네일(마지막 선택)

@@ -59,6 +59,18 @@ export interface PublishState {
   thumbnails: PublishThumbnail[];
   frames: PublishFrame[];
   requests: PublishRequest[];
+  /** #441 — 마지막 GPT 썸네일 프롬프트(아직 안 만들었으면 null/없음). */
+  gpt_prompt?: PublishGptPrompt | null;
+}
+
+/** #441 — GPT(외부 이미지 생성)용 썸네일 프롬프트. 서버 템플릿으로 만든다(LLM 호출 없음). */
+export interface PublishGptPrompt {
+  prompt: string;
+  style_note: string;
+  width: number;
+  height: number;
+  generated_at: string;
+  updated_at: string;
 }
 
 export interface FrameCaptureItem {
@@ -111,6 +123,16 @@ export const capturePublishFrames = (pid: string, items: FrameCaptureItem[] = []
 
 export const deletePublishFrame = (pid: string, frameId: string) =>
   api.delete(`${base(pid)}/frames/${frameId}`).then((r) => r.data);
+
+/** #441 — 프롬프트 새로 만들기. styleNote 를 생략하면 저장된 메모를 쓴다. */
+export const generateGptPrompt = (pid: string, styleNote?: string) =>
+  api
+    .post<PublishGptPrompt>(`${base(pid)}/gpt-prompt`, styleNote === undefined ? {} : { style_note: styleNote })
+    .then((r) => r.data);
+
+/** #441 — 사용자가 고친 프롬프트·메모 저장. */
+export const updateGptPrompt = (pid: string, patch: { prompt?: string; style_note?: string }) =>
+  api.patch<PublishGptPrompt>(`${base(pid)}/gpt-prompt`, patch).then((r) => r.data);
 
 export const createPublishRequest = (
   pid: string,
