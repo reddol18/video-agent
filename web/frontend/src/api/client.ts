@@ -281,6 +281,26 @@ export const thumbnailUrl = (projectId: string, filename: string) =>
 export const footageStreamUrl = (projectId: string, filename: string) =>
   `${BASE}/api/projects/${projectId}/footage/${encodeURIComponent(filename)}/stream`;
 
+/**
+ * #442 — 화면 표시(<video>) 전용 스트림 URL. 원본이 브라우저 비호환 코덱(hevc 등)이면 서버가
+ * H.264 프록시를 준다. H.264 원본은 기존과 동일하게 원본 그대로.
+ * Blob 으로 받아 재업로드·분할·크롭·다운로드하는 곳에는 쓰지 말 것(원본 손실) — `footageStreamUrl` 사용.
+ */
+export const footagePlayableStreamUrl = (projectId: string, filename: string) =>
+  `${BASE}/api/projects/${projectId}/footage/${encodeURIComponent(filename)}/stream?playable=1`;
+
+/** #442 — 원본이 브라우저에서 재생 불가(프록시 필요)한지 서버에 묻는다. 실패하면 false. */
+export async function footageNeedsProxy(projectId: string, filename: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${BASE}/api/projects/${projectId}/footage/${encodeURIComponent(filename)}/playable-info`);
+    if (!res.ok) return false;
+    const data = (await res.json()) as { needs_proxy?: boolean };
+    return !!data.needs_proxy;
+  } catch {
+    return false;
+  }
+}
+
 /** BGM 트랙 audio_asset_id → 스트림 URL. BGM 은 프로젝트에 등록한 오디오(스튜디오 자산)만 쓴다(#419). */
 export function resolveBgmStreamUrl(projectId: string, audioAssetId: string): string {
   return studioAssetStreamUrl(projectId, audioAssetId);

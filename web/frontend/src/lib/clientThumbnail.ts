@@ -127,6 +127,13 @@ export function extractFirstFrameFromVideoUrl(
 
     const capture = () => {
       if (settled) return;
+      // #442 — 브라우저가 비디오 트랙을 디코드하지 못하면(hevc 등) 오디오만 로드되어
+      // videoWidth=0 인 채 loadeddata/seeked 가 온다. 그대로 그리면 검은 PNG 가 캐시된다.
+      // 실패로 돌려 호출자의 백엔드(ffmpeg) 썸네일 폴백을 타게 한다.
+      if (video.videoWidth === 0 || video.videoHeight === 0) {
+        fail("video track not decodable");
+        return;
+      }
       try {
         const aspect = video.videoWidth > 0 && video.videoHeight > 0
           ? video.videoHeight / video.videoWidth

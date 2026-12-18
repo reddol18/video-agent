@@ -168,6 +168,26 @@ export async function getCachedFileUrl(
   }
 }
 
+/**
+ * #442 — 화면 표시(<video>) 전용 URL. 서버가 "브라우저 비호환 코덱(hevc 등)"이라고 답하면
+ * 원본(로컬 ObjectURL 포함) 대신 서버 H.264 프록시 스트림을 준다. 그 밖에는 `getCachedFileUrl` 과 동일.
+ * 분할·크롭 저장처럼 원본 바이트가 필요한 곳은 반드시 `getCachedFileUrl` 을 쓸 것.
+ */
+export async function getCachedPlayableFileUrl(
+  projectId: string,
+  filename: string
+): Promise<string> {
+  const base = `/api/projects/${encodeURIComponent(projectId)}/footage/${encodeURIComponent(filename)}`;
+  try {
+    const res = await fetch(`${base}/playable-info`);
+    if (res.ok) {
+      const data = (await res.json()) as { needs_proxy?: boolean };
+      if (data.needs_proxy) return `${base}/stream?playable=1`;
+    }
+  } catch { /* 조회 실패면 기존 경로 */ }
+  return getCachedFileUrl(projectId, filename);
+}
+
 export function revokeCachedUrls(): void {
   // ObjectURL(blob:)만 revoke 대상 — 서버 폴백 URL(/api/...)은 revoke 불필요
   _urlCache.forEach((url) => {

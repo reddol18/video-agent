@@ -74,9 +74,12 @@ export function getThumbnailCache(): ThumbnailCache {
  * (1) 파일이 거의 갱신되지 않고 (2) 사용자가 명시적으로 페이지를
  * 새로고침하는 경우가 드물기 때문에 단순 키를 사용한다.
  * 무효화가 필요한 경우 사용자가 브라우저 캐시 삭제로 처리 가능.
+ *
+ * #442 — `v2` 접두: 예전 추출기가 hevc 등 디코드 불가 영상에서 검은 PNG 를 만들어
+ * 캐시에 남겼다. 추출기가 이제 그 경우를 실패로 처리하므로, 키를 바꿔 옛 항목을 한 번 버린다.
  */
 export function serverFootageCacheKey(projectId: string, filename: string): string {
-  return `server:${projectId}:${filename}`;
+  return `server:v2:${projectId}:${filename}`;
 }
 
 /** 테스트용 — 주입된 캐시 구현으로 교체. */

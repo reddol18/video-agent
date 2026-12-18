@@ -99,7 +99,8 @@ export default function FootageSourceDialog({
   const selectedItem = selectedAsset ? itemByFilename.get(selectedAsset.filename) ?? null : null;
   const isImage = selectedAsset?.asset_type === "image";
   const previewUrl = selectedAsset
-    ? `/api/projects/${projectId}/footage/${encodeURIComponent(selectedAsset.filename)}/stream`
+    // #442 — 표시 전용(playable=1): 비호환 코덱(hevc)은 서버가 H.264 프록시로 응답. 이미지·H.264 는 원본 그대로.
+    ? `/api/projects/${projectId}/footage/${encodeURIComponent(selectedAsset.filename)}/stream?playable=1`
     : null;
 
   const fmtDur = (s: number): string =>

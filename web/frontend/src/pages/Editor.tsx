@@ -4404,7 +4404,8 @@ function DesktopEditor({ projectId, onBack, onOpenStudio, onOpenBgm, onOpenPubli
         const target = scenes.find((s) => s.scene_id === splitTargetSceneId);
         if (!target || target.footage?.type !== "clip") return null;
         const f = target.footage as import("../types").ClipEffect;
-        const url = `/api/projects/${projectId}/footage/${encodeURIComponent(f.file)}/stream`;
+        // #442 — 표시 전용(playable=1): 비호환 코덱(hevc)은 서버가 H.264 프록시로 응답.
+        const url = `/api/projects/${projectId}/footage/${encodeURIComponent(f.file)}/stream?playable=1`;
         return (
           <SplitSceneDialog
             open={true}

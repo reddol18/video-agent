@@ -832,7 +832,7 @@ export default function Setup({
             ) : (
               <video
                 key={previewAsset.asset_id}
-                src={`/api/projects/${initialProjectId}/footage/${encodeURIComponent(previewAsset.filename)}/stream`}
+                src={`/api/projects/${initialProjectId}/footage/${encodeURIComponent(previewAsset.filename)}/stream?playable=1`}
                 style={styles.previewModalMedia}
                 controls
                 autoPlay

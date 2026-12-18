@@ -12,6 +12,7 @@ import {
 import {
   saveAsset,
   getCachedFileUrl,
+  getCachedPlayableFileUrl,
   getProjectDirectory,
   requestProjectDirectory,
 } from "../lib/fileStore";
@@ -985,12 +986,13 @@ function AssetsTab({
 
   useEffect(() => {
     if (!splitTarget) { setSplitUrl(null); return; }
-    getCachedFileUrl(projectId, splitTarget.filename).then(setSplitUrl).catch(() => setSplitUrl(null));
+    // #442 — 표시 전용: 비호환 코덱(hevc)은 서버 H.264 프록시로. 저장(handleSplitSave)은 원본을 쓴다.
+    getCachedPlayableFileUrl(projectId, splitTarget.filename).then(setSplitUrl).catch(() => setSplitUrl(null));
   }, [splitTarget, projectId]);
 
   useEffect(() => {
     if (!cropTarget) { setCropUrl(null); return; }
-    getCachedFileUrl(projectId, cropTarget.filename).then(setCropUrl).catch(() => setCropUrl(null));
+    getCachedPlayableFileUrl(projectId, cropTarget.filename).then(setCropUrl).catch(() => setCropUrl(null));
   }, [cropTarget, projectId]);
 
   // 분할 화면의 <video> 재생 위치를 구독 — 프레임 스트립 하이라이트용.

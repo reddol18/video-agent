@@ -1938,22 +1938,88 @@ def get_thumbnail(project_id: str, filename: str):
     return _serve_footage_thumbnail(src, width=320, project_id=project_id)
 
 
+# #442 — 브라우저(<video>)가 디코드할 수 있는 비디오 코덱. 이 밖(hevc 등)이면 화면이 검게 나온다.
+_BROWSER_PLAYABLE_VCODECS = {"h264", "vp8", "vp9", "av1"}
+# 경로 → (size, mtime_ns, codec). 원본이 바뀌면 size/mtime 이 달라져 다시 판정한다.
+_VCODEC_CACHE: dict[str, tuple[int, int, str | None]] = {}
+_VCODEC_CACHE_LOCK = threading.Lock()
+
+
+def _probe_video_codec(src: Path) -> str | None:
+    """첫 비디오 스트림의 codec_name(소문자). 비디오가 아니거나 실패하면 None. 크기+mtime 으로 캐시."""
+    try:
+        st = src.stat()
+    except OSError:
+        return None
+    key = str(src)
+    with _VCODEC_CACHE_LOCK:
+        hit = _VCODEC_CACHE.get(key)
+    if hit and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
+        return hit[2]
+    codec: str | None = None
+    try:
+        r = subprocess.run(
+            [ffprobe_bin(), "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(src)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        codec = (r.stdout.strip().splitlines() or [""])[0].strip().lower() or None
+    except Exception as e:
+        print(f"[stream] 코덱 판정 실패 {src.name}: {e}", flush=True)
+        return None  # 실패는 캐시하지 않는다 — 다음 요청에서 재시도.
+    with _VCODEC_CACHE_LOCK:
+        _VCODEC_CACHE[key] = (st.st_size, st.st_mtime_ns, codec)
+    return codec
+
+
+def _needs_browser_proxy(src: Path) -> bool:
+    """브라우저가 재생 못 하는 비디오 코덱이면 True. 비디오 확장자가 아니면 ffprobe 없이 False."""
+    if src.suffix.lower() not in _PROXY_VIDEO_EXTS:
+        return False
+    codec = _probe_video_codec(src)
+    return codec is not None and codec not in _BROWSER_PLAYABLE_VCODECS
+
+
+@router.get("/{project_id}/footage/{filename}/playable-info")
+def footage_playable_info(project_id: str, filename: str):
+    """#442 — 원본을 브라우저가 그대로 재생할 수 있는지. 클라 표시 경로 선택용(가벼운 조회)."""
+    p = store.get_project(project_id)
+    if not p or not p.footage_dir:
+        return {"needs_proxy": False}
+    src = Path(p.footage_dir) / filename
+    if not src.exists() or not src.is_file():
+        return {"needs_proxy": False}
+    return {"needs_proxy": _needs_browser_proxy(src)}
+
+
 @router.get("/{project_id}/footage/{filename}/stream")
-def stream_footage(project_id: str, filename: str):
+def stream_footage(project_id: str, filename: str, playable: bool = False):
+    """footage 원본 스트림.
+
+    `playable=1`(#442) 은 **화면 표시 전용** 이다. 원본이 브라우저 비호환 코덱(hevc 등)이면
+    H.264 프록시(`_ensure_proxy`)를 대신 응답한다. H.264 등 호환 코덱은 기존처럼 원본 그대로.
+    파라미터 없는 기본 호출은 항상 원본을 준다 — Blob 으로 받아 서버 재업로드·클라 분할/크롭·
+    마이그레이션 다운로드에 쓰는 호출처가 있어, 거기에 프록시가 섞이면 원본이 손실된다.
+    """
     p = store.get_project(project_id)
     if not p:
         raise HTTPException(404)
     src = Path(p.footage_dir) / filename
     if not src.exists():
         raise HTTPException(404, "파일을 찾을 수 없습니다")
+    serve = src
+    if playable and src.is_file() and _needs_browser_proxy(src):
+        proxy = _ensure_proxy(project_id, filename)
+        if proxy and proxy.exists():
+            serve = proxy
     # #301 — 영상 스트리밍 egress 기록
     try:
         from ..cost_tracker import measure_phase
         with measure_phase(project_id) as _est:
-            _est.record_egress(bytes_size=src.stat().st_size)
+            _est.record_egress(bytes_size=serve.stat().st_size)
     except Exception as _err:
         print(f"[cost] footage_stream 기록 실패: {_err}")
-    return FileResponse(str(src))
+    return FileResponse(str(serve))
 
 
 @router.get("/{project_id}/footage/{filename}/exists")
