@@ -281,6 +281,32 @@ def _prune_scene_state(scene_state: dict) -> dict:
     return pruned
 
 
+def _has_effective_slowmo(motions) -> bool:
+    """씬 motions 에 효과가 있는 slowmo(speed != 1.0, duration > 0)가 있는지 (#444).
+
+    `src.clip_editor._normalize_slowmo_params` 와 같은 정규화(기본 0.5, 0.25~1.0 클램프)를 쓴다.
+    """
+    if not isinstance(motions, list):
+        return False
+    for m in motions:
+        if not isinstance(m, dict) or str(m.get("motion_type", "")).strip() != "slowmo":
+            continue
+        try:
+            if float(m.get("duration_sec", 1.0) or 0.0) <= 0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        params = m.get("params") if isinstance(m.get("params"), dict) else {}
+        try:
+            speed = float(params.get("speed", 0.5))
+        except (TypeError, ValueError):
+            speed = 0.5
+        speed = max(0.25, min(1.0, speed))
+        if abs(speed - 1.0) >= 1e-6:
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class FinalStageKey:
     """최종 미리보기 캐시 키 입력.
@@ -332,6 +358,12 @@ class FinalStageKey:
             _fs, _ts = 1.0, 1.0
         if abs(_fs - 1.0) > 1e-9 or abs(_ts - 1.0) > 1e-9:
             payload["speed_logic"] = 438
+        # #444 — 부분 구간 slowmo 씬은 미리보기 오디오(나레이션 보존) 로직이 바뀌었다.
+        # 옛 결과(슬로 전 길이에서 나레이션이 잘린 mp4)가 HIT 되지 않도록 리비전을 넣는다.
+        # 부분/전체 판정은 클립 길이가 있어야 해서 여기선 유효한 slowmo 가 있는 씬 전체로 잡는다
+        # (상위집합 — 전체 구간 slowmo 씬은 1회 미스 후 같은 결과). slowmo 없는 씬은 키 불변.
+        if _has_effective_slowmo(self.scene_state.get("motions")):
+            payload["slowmo_audio_logic"] = 444
         return payload
 
     def _base_payload(self) -> dict:

@@ -2359,6 +2359,67 @@ def _probe_has_audio(path: str) -> bool:
     return bool(r.stdout.strip())
 
 
+def _rebuild_partial_slowmo_audio(video_path: str, tts_path: str, footage_path: str, footage_volume) -> bool:
+    """#444 — 부분 구간 slowmo 씬 미리보기의 오디오를 나레이션 보존 정책으로 다시 만든다.
+
+    부분 slowmo 는 영상만 늘리고 오디오를 버린다(-an). 예전엔 슬로 전 길이로 섞인 오디오를
+    다시 붙여 나레이션이 슬로 전 클립 길이에서 잘렸다. 정책:
+      - 나레이션(tts_path, 0초 시작 merged wav)은 원래 속도로 끝까지 재생.
+      - 씬 길이 = max(슬로 적용 후 영상 길이, 나레이션 끝). 나레이션이 더 길면 마지막 프레임 정지.
+      - 현장음은 원래 속도 그대로 두고 apad 로 무음 패딩(슬로 구간 싱크는 맞추지 않음, 단순화).
+    video_path 를 제자리 교체한다. 실패하면 원본을 그대로 두고 False.
+    """
+    import os as _os_psm
+    import tempfile as _tf_psm
+
+    r_v = subprocess.run(
+        [ffprobe_bin(), "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=duration", "-of", "csv=p=0", video_path],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    try:
+        v_dur = float(r_v.stdout.strip().splitlines()[0].rstrip(","))
+    except (ValueError, IndexError):
+        v_dur = _ffprobe_duration(video_path) or 0.0
+    n_dur = _ffprobe_duration(tts_path) or 0.0
+    if v_dur <= 0 or n_dur <= 0:
+        return False
+    total = max(v_dur, n_dur)
+    try:
+        fav = float(footage_volume) if footage_volume is not None else 0.3
+    except (TypeError, ValueError):
+        fav = 0.3
+
+    cmd = [ffmpeg_bin(), "-y", "-i", video_path, "-i", tts_path]
+    if _probe_has_audio(footage_path):
+        cmd += ["-i", footage_path]
+        fc = (
+            f"[1:a]apad=whole_dur={total:.3f}[tts];"
+            f"[2:a]volume={fav},apad=whole_dur={total:.3f}[orig];"
+            f"[orig][tts]amix=inputs=2:normalize=0:duration=longest[aout]"
+        )
+    else:
+        fc = f"[1:a]apad=whole_dur={total:.3f}[aout]"
+    pad = total - v_dur
+    if pad > 0.02:
+        # 나레이션이 영상보다 길다 → 마지막 프레임을 정지해 나레이션 끝까지 화면 유지.
+        fc += f";[0:v]tpad=stop_mode=clone:stop_duration={pad:.3f}[vout]"
+        cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "[aout]",
+                "-c:v", "libx264", "-crf", "23", "-preset", "fast", "-pix_fmt", "yuv420p"]
+    else:
+        cmd += ["-filter_complex", fc, "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy"]
+    fd, out_path = _tf_psm.mkstemp(suffix=".mp4", prefix="vag_psm_audio_")
+    _os_psm.close(fd)
+    cmd += ["-c:a", "aac", "-t", f"{total:.3f}", "-movflags", "+faststart", out_path]
+    r = subprocess.run(cmd, capture_output=True)
+    if r.returncode == 0 and Path(out_path).exists() and Path(out_path).stat().st_size > 0:
+        _os_psm.replace(out_path, video_path)
+        return True
+    Path(out_path).unlink(missing_ok=True)
+    print(f"[preview-render] 부분 슬로 오디오 재합성 실패(무시): {r.stderr.decode(errors='ignore')[:200]}", flush=True)
+    return False
+
+
 def _ffprobe_duration(path: str) -> float | None:
     r = subprocess.run(
         [ffprobe_bin(), "-v", "error", "-show_entries", "format=duration",
@@ -3679,6 +3740,9 @@ def _scene_preview_render_impl(
                     _speed_tmp_ref.append(_speed_path_str)
                 footage_dur = _ffprobe_duration(str(footage_path)) or footage_dur
 
+        # #444 — 부분 구간 slowmo + TTS 가 있는 영상 씬에서만 True(아래 TTS 합성 분기에서 판정).
+        _partial_slowmo_mix = False
+
         if is_image_footage:
             # 이미지(켄번스) — 기본은 TTS 길이로, footage_speed가 있으면 영상만 짧게(=TTS/속도).
             # TTS 오디오는 원본 속도 그대로 유지(사용자 의도: 영상만 빨리/느리게).
@@ -3794,9 +3858,22 @@ def _scene_preview_render_impl(
                     _rot_raw_pre = 0
                 _clip_rotation_pre = _rot_raw_pre if _rot_raw_pre in (0, 90, 180, 270) else 0
 
+            # #444 — 부분 구간 slowmo 씬은 모션 단계에서 영상이 늘어난다. footage 를 TTS 길이로
+            # 미리 늘리지 않고(아래 else 분기 건너뜀) 원본 길이로 합성한 뒤, 모션 단계 직후
+            # 나레이션 보존 오디오를 다시 만든다(_partial_slowmo_mix). 부분 슬로 없는 씬은 False → 기존 경로.
+            if tts_dur is not None and footage_dur:
+                try:
+                    from src.clip_editor import scene_has_partial_slowmo as _has_partial_slowmo
+                    _partial_slowmo_mix = _has_partial_slowmo(
+                        [_m.model_dump() for _m in (scene.motions or [])], float(footage_dur),
+                    )
+                except Exception as _psm_err:
+                    print(f"[preview-render] 부분 슬로 판정 실패(무시) scene={scene_id}: {_psm_err}", flush=True)
+                    _partial_slowmo_mix = False
+
             if tts_dur is None:
                 pass  # 위에서 복사 처리됨
-            elif required_dur <= footage_dur:
+            elif required_dur <= footage_dur or _partial_slowmo_mix:
                 # TTS가 footage보다 짧거나 같음 → footage 원본 길이 유지 + TTS 합성 (#268)
                 # 영상은 footage 길이 그대로, TTS는 끝까지 재생되고 이후 구간은
                 # footage 원본 오디오(있으면) 또는 무음. duration=first(=footage)로 길이 고정.
@@ -4171,6 +4248,19 @@ def _scene_preview_render_impl(
             except Exception as _eff_e:
                 print(f"[preview] '{category}' 적용 실패: {_eff_e}\n{_tb_eff.format_exc()}", flush=True)
                 Path(eff_path_str).unlink(missing_ok=True)
+            # #444 — 부분 slowmo 씬만: 위 재부착(슬로 전 길이 오디오) 결과 위에 나레이션 보존
+            # 오디오를 다시 만든다. 실패하면 위 결과(기존 동작)를 그대로 두고 캐시하지 않는다.
+            if category == "motion" and _partial_slowmo_mix:
+                try:
+                    _psm_ok = _rebuild_partial_slowmo_audio(
+                        tmp_path_str, str(tts_path), str(footage_path),
+                        getattr(scene, "footage_audio_volume", 0.3),
+                    )
+                except Exception as _psm_e:
+                    print(f"[preview] 부분 슬로 오디오 재합성 예외(무시): {_psm_e}", flush=True)
+                    _psm_ok = False
+                if not _psm_ok:
+                    _final_hash = None
 
         # #440 — 오버레이 SFX·씬 SFX·삐 소리를 최종 렌더와 같은 규칙으로 섞는다.
         # 모든 영상 효과가 끝난 뒤(길이 확정 후) 오디오만 한 번 더 합성한다. 엔트리가 없으면 생략.

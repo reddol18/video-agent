@@ -5057,6 +5057,38 @@ def _build_motion_filter_complex(
     return ";".join(stmts)
 
 
+def scene_has_partial_slowmo(motions: list[dict] | None, clip_duration: float) -> bool:
+    """`apply_scene_motions` 가 부분 구간 slowmo(filter_complex, -an) 분기를 탈지 판정한다 (#444).
+
+    판정 규칙은 `apply_scene_motions` 와 같다 — 유효한 부분 구간 slowmo 가 1개 이상 있고,
+    씬 전체 구간 slowmo 가 없을 때만 True. 미리보기가 이 씬만 나레이션 보존 오디오 경로로
+    분기하는 데 쓴다(부분 슬로가 없는 씬은 False → 기존 경로 그대로).
+    """
+    if not motions:
+        return False
+    has_partial = False
+    for m in motions:
+        if not isinstance(m, dict):
+            continue
+        if str(m.get("motion_type", "")).strip() != "slowmo":
+            continue
+        try:
+            start_sec = float(m.get("start_sec", 0.0) or 0.0)
+            duration_sec = float(m.get("duration_sec", 1.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        params = m.get("params") if isinstance(m.get("params"), dict) else {}
+        if _build_slowmo_vf(start_sec, duration_sec, params, clip_duration):
+            return False  # 전체 구간 slowmo 가 있으면 vf chain 경로(부분 분기 아님)
+        if _normalize_slowmo_params(params) is None or duration_sec <= 0:
+            continue
+        s = max(0.0, start_sec)
+        e = min(s + duration_sec, float(clip_duration)) if clip_duration > 0 else s + duration_sec
+        if e > s:
+            has_partial = True
+    return has_partial
+
+
 def apply_scene_motions(
     src_path: str,
     dst_path: str,
